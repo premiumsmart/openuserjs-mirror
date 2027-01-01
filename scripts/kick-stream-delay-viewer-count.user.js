@@ -2,7 +2,7 @@
 // @name         Kick Stream Delay & Viewer Count
 // @name:pl      Kick.com - Wycinanie klipów (16:9/9:16), opóźnienie transmisji i ukryci widzowie
 // @namespace    http://tampermonkey.net/
-// @version      1.3.1.16
+// @version      1.3.1.17
 // @description  Local 16:9 & 9:16 MP4 clip downloader (WebGL2/WebCodecs GPU, no publishing, no watermark), stream latency, hidden viewer counts, rewind pause, diagnostics and volume/quality memory. Mo'Kick compatible.
 // @description:pl Lokalne wycinanie i pobieranie klipów 16:9/9:16 MP4 (WebGL2/WebCodecs GPU, bez publikacji i znaku wodnego), opóźnienie transmisji, ukryci widzowie, pauza przy cofaniu i diagnostyka. Zgodny z Mo'Kick.
 // @author       Premiumsmart
@@ -3619,8 +3619,24 @@ function startRuntime(initialSettings, hooks) {
     let speedUpFactor = settings.speedUpFactor;
     let latencyHistory = [];
 
+    function isRenderedVideo(video) {
+        if (!video || !video.getClientRects().length) return false;
+        const rect = video.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+    }
+
     function getVideo() {
-        return document.querySelector('#video-player') || document.querySelector('video');
+        const page = activePage();
+        const pagePlayers = [...page.querySelectorAll('#video-player')];
+        const visiblePagePlayer = pagePlayers.find(isRenderedVideo);
+        if (visiblePagePlayer) return visiblePagePlayer;
+        const allPlayers = [...document.querySelectorAll('#video-player')];
+        const visiblePlayer = allPlayers.find(isRenderedVideo);
+        if (visiblePlayer) return visiblePlayer;
+        const visibleVideos = [...page.querySelectorAll('video')].filter(isRenderedVideo);
+        const activeVideo = visibleVideos.find(v => v.readyState > 0) || visibleVideos[0];
+        if (activeVideo) return activeVideo;
+        return pagePlayers[0] || allPlayers[0] || document.querySelector('video');
     }
 
     // Kick keeps recently visited pages mounted but hidden (display: none) after client-side navigation,
@@ -3686,12 +3702,12 @@ function startRuntime(initialSettings, hooks) {
             || (list.length === 1 && getComputedStyle(list[0]).display !== 'none' ? list[0] : null);
     }
 
-    // Zwraca { row } — rząd statystyk, do którego wstawiamy badge (jako pierwsze dziecko w starym/Mo'Kick,
+    // Zwraca { row } - rząd statystyk, do którego wstawiamy badge (jako pierwsze dziecko w starym/Mo'Kick,
     // na końcu w nowym wierszu <span> Kicka 12.2026).
     function findStatsRow() {
         // PRIORYTET Mo'Kick: gdy aktywny, ma WŁASNY widoczny blok (Viewers/Chatters/Participation),
         // ODDZIELNY od natywnego licznika Kicka ("X oglądających"), który siedzi niżej z ikonami akcji.
-        // Musimy trafić w blok Mo'Kick, nie w natywny — inaczej badge ląduje "na dole" (regresja v1.2.2).
+        // Musimy trafić w blok Mo'Kick, nie w natywny - inaczej badge ląduje "na dole" (regresja v1.2.2).
         const moRow = findMoKickStatsRow();
         if (moRow) return moRow;
 
@@ -3714,8 +3730,8 @@ function startRuntime(initialSettings, hooks) {
                 && row.querySelectorAll(':scope > button:not(#kdd-player-clip-btn)').length < 2) return row;
         }
 
-        // Fallback dla UKRYTEJ liczby widzów (opcja w panelu twórcy): brak viewer-count i brak liczby —
-        // zostaje sam rząd self-end (z przyciskiem share). Celujemy w niego — tam gdzie normalnie jest licznik.
+        // Fallback dla UKRYTEJ liczby widzów (opcja w panelu twórcy): brak viewer-count i brak liczby -
+        // zostaje sam rząd self-end (z przyciskiem share). Celujemy w niego - tam gdzie normalnie jest licznik.
         const titles = [...page.querySelectorAll('[data-testid="livestream-title"]')];
         const title = titles.find(el => el.getClientRects().length) || titles[0];
         if (title) {
@@ -3851,7 +3867,7 @@ function startRuntime(initialSettings, hooks) {
         const badge = document.createElement('div');
         badge.id = 'delay-display';
         badge.className = 'flex items-center gap-1 text-sm font-bold relative';
-        // Style inline — nie polegamy na tym, że klasy Tailwind Kicka istnieją.
+        // Style inline - nie polegamy na tym, że klasy Tailwind Kicka istnieją.
         // The margin cancels the padding, so the hover background does not move Kick's row.
         badge.style.cssText = 'display:flex;align-items:center;gap:5px;font-weight:bold;font-size:0.875rem;padding:4px 6px;margin:-4px -6px;border-radius:6px';
         badge.innerHTML = `${clockIcon(16)}<span id="delay-text" data-kdd-value></span>`;
@@ -3974,16 +3990,16 @@ function startRuntime(initialSettings, hooks) {
 
         function findPlayerRoot(video) {
             if (!video) return null;
+            const controlsSelector = 'button[data-testid="video-player-clip"], button:has(svg[data-ds-icon="Clip"]), button[data-testid="video-player-theatre-mode"], button:has(svg[data-ds-icon="ViewTheatre"]), button[data-testid="video-player-fullscreen"], button:has(svg[data-ds-icon="FullscreenExpand"]), button:has(svg[data-ds-icon="Settings"]), button:has(svg[data-ds-icon="Pause"]), button:has(svg[data-ds-icon="Play"])';
             const fullscreen = document.fullscreenElement;
             if (fullscreen && fullscreen !== video && fullscreen.contains(video)) return fullscreen;
             const injected = video.closest('#injected-channel-player');
-            if (injected) return injected;
-            const selector = 'button[data-testid="video-player-clip"], button:has(svg[data-ds-icon="Clip"]), button[data-testid="video-player-fullscreen"], button:has(svg[data-ds-icon="Pause"]), button:has(svg[data-ds-icon="Play"])';
-            for (let node = video.parentElement, depth = 0; node && node !== document.body && depth < 8;
+            if (injected && injected.querySelector(controlsSelector)) return injected;
+            for (let node = video.parentElement, depth = 0; node && node !== document.body && depth < 10;
                 node = node.parentElement, depth++) {
-                if (node.querySelector(selector)) return node;
+                if (node.querySelector(controlsSelector)) return node;
             }
-            return null;
+            return injected || null;
         }
 
         function detach() {
@@ -3998,15 +4014,24 @@ function startRuntime(initialSettings, hooks) {
                 return;
             }
             let anchor = null, position = null, group = null;
-            const nativeClip = [...root.querySelectorAll('button[data-testid="video-player-clip"], button:has(svg[data-ds-icon="Clip"])')]
-                .find(el => el !== btn);
+            const isUsableButton = el => el && el !== btn && el.parentElement;
+            let nativeClip = [...root.querySelectorAll('button[data-testid="video-player-clip"], button:has(svg[data-ds-icon="Clip"])')]
+                .find(isUsableButton);
+            if (!nativeClip) {
+                nativeClip = [...root.querySelectorAll('button')].find(el => {
+                    if (!isUsableButton(el) || el.closest('[role="menu"], [role="dialog"]')) return false;
+                    const text = (el.textContent || '').trim();
+                    const aria = el.getAttribute('aria-label') || '';
+                    return /^(Klip|Clip)$/i.test(text) || /\b(klip|clip)\b/i.test(aria);
+                });
+            }
             if (nativeClip?.parentElement) {
                 anchor = nativeClip;
                 position = 'after';
                 group = nativeClip.parentElement;
             } else {
-                const fallback = [...root.querySelectorAll('button[data-testid="video-player-theatre-mode"], button[data-testid="video-player-fullscreen"], button:has(svg[data-ds-icon="FullscreenExpand"]), button:has(svg[data-ds-icon="Settings"])')]
-                    .find(el => el !== btn);
+                const fallback = [...root.querySelectorAll('button[data-testid="video-player-theatre-mode"], button:has(svg[data-ds-icon="ViewTheatre"]), button[data-testid="video-player-fullscreen"], button:has(svg[data-ds-icon="FullscreenExpand"]), button:has(svg[data-ds-icon="Settings"])')]
+                    .find(isUsableButton);
                 if (fallback?.parentElement) {
                     anchor = fallback;
                     position = 'before';
@@ -4972,7 +4997,20 @@ function createChatLatencyDisplay() {
     }
 
     function hasExternalLatency(container) {
-        return Array.from(container.querySelectorAll('span, div')).some(element => {
+        const scope = container.closest?.('[data-header]') || container;
+        // Wykrywanie nowego wskaznika latencji Enhancera 5.6.0 (sama liczba np. "4.8 s" bez slowa "Latency:").
+        const enhancerNodes = scope.querySelectorAll('.enhancer-latency-header, [data-enhancer-latency] .enhancer-latency-header, [data-quality]');
+        for (const el of enhancerNodes) {
+            if (badge && (el === badge || badge.contains(el))) continue;
+            if (!el.getClientRects().length) continue;
+            const qualityEl = el.hasAttribute('data-quality') ? el : el.querySelector('[data-quality]');
+            if (qualityEl) {
+                const quality = (qualityEl.getAttribute('data-quality') || '').trim();
+                if (quality && quality !== 'Stream offline' && quality !== 'Unavailable') return true;
+            }
+            if (/\d[\d.,]*\s*m?s\b/i.test(el.textContent || '')) return true;
+        }
+        return Array.from(scope.querySelectorAll('span, div')).some(element => {
             if (badge && (element === badge || badge.contains(element))) return false;
             const titleHiddenByUs = hiddenTitle && (element === hiddenTitle.node || hiddenTitle.node.contains(element));
             if (!titleHiddenByUs && !element.getClientRects().length) return false;
@@ -5022,8 +5060,8 @@ function createChatLatencyDisplay() {
             badge.id = 'delay-chat-display';
             badge.dataset.kddChatLayout = isModern ? 'modern' : 'legacy';
             if (isModern) {
-                badge.style.cssText = 'display:inline-flex;align-items:center;gap:4px;margin-left:auto;margin-right:4px;padding:2px 8px;border-radius:999px;font-size:11.5px;font-weight:700;line-height:18px;white-space:nowrap;flex-shrink:0;pointer-events:auto;-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);font-variant-numeric:tabular-nums';
-                badge.innerHTML = clockIcon(12);
+                badge.style.cssText = 'display:inline-flex;align-items:center;gap:5px;margin-left:auto;margin-right:6px;padding:0;border:0;border-radius:0;background:transparent;font-size:12.5px;font-weight:700;line-height:18px;white-space:nowrap;flex-shrink:0;pointer-events:auto;font-variant-numeric:tabular-nums';
+                badge.innerHTML = clockIcon(13);
             } else {
                 badge.style.cssText = 'position:absolute;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:7px;font-size:14px;font-weight:700;line-height:20px;white-space:nowrap;pointer-events:none;color:inherit';
                 badge.innerHTML = clockIcon(15);
@@ -5046,12 +5084,10 @@ function createChatLatencyDisplay() {
         const label = badge.children[1];
         if (isModern) {
             badge.style.color = `rgb(${tone})`;
-            badge.style.background = `rgba(${tone}, ${measurement.rewound ? '.18' : '.12'})`;
-            badge.style.border = `1px solid rgba(${tone}, ${measurement.rewound ? '.46' : '.32'})`;
             const shortText = measurement.rewound ? runtimeText.rewoundChatShort : formatDelay(measurement);
             if (label.textContent !== shortText) label.textContent = shortText;
             const hint = measurement.rewound ? runtimeText.rewoundHint : runtimeText.bufferHint;
-            badge.title = `${runtimeText.latency}: ${shortText} — ${hint}`;
+            badge.title = `${runtimeText.latency}: ${shortText} - ${hint}`;
             badge.setAttribute('aria-label', `${runtimeText.latency}: ${shortText}`);
         } else {
             badge.title = measurement.rewound ? runtimeText.rewoundHint : runtimeText.bufferHint;
@@ -5075,7 +5111,7 @@ function createChatLatencyDisplay() {
             catchingUp: (rate, stop) => `Przyspieszanie ${rate} do zapasu ${stop} s`,
             rewoundBadge: sec => `−${Math.round(sec)} s · pauza 1×`,
             rewoundChatShort: '1× pauza',
-            rewoundHint: 'Wykryto ręczne cofnięcie w buforze — przyspieszanie wstrzymane (1×)',
+            rewoundHint: 'Wykryto ręczne cofnięcie w buforze - przyspieszanie wstrzymane (1×)',
             returnLiveAction: 'Kliknij, aby wrócić na LIVE',
             cutClip: 'Wytnij klip' },
         en: { latency: 'Latency', viewers: 'viewers',
@@ -5084,7 +5120,7 @@ function createChatLatencyDisplay() {
             catchingUp: (rate, stop) => `Speeding up ${rate} to a ${stop} s buffer`,
             rewoundBadge: sec => `−${Math.round(sec)} s · 1× paused`,
             rewoundChatShort: '1× paused',
-            rewoundHint: 'Manual rewind detected — automatic catch-up paused (1×)',
+            rewoundHint: 'Manual rewind detected - automatic catch-up paused (1×)',
             returnLiveAction: 'Click to return to live',
             cutClip: 'Cut clip' }
     };
