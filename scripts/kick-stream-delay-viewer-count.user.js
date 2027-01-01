@@ -2,7 +2,7 @@
 // @name         Kick Stream Delay & Viewer Count
 // @name:pl      Kick.com - Wycinanie klipów (16:9/9:16), opóźnienie transmisji i ukryci widzowie
 // @namespace    http://tampermonkey.net/
-// @version      1.3.1.17
+// @version      1.3.1.18
 // @description  Local 16:9 & 9:16 MP4 clip downloader (WebGL2/WebCodecs GPU, no publishing, no watermark), stream latency, hidden viewer counts, rewind pause, diagnostics and volume/quality memory. Mo'Kick compatible.
 // @description:pl Lokalne wycinanie i pobieranie klipów 16:9/9:16 MP4 (WebGL2/WebCodecs GPU, bez publikacji i znaku wodnego), opóźnienie transmisji, ukryci widzowie, pauza przy cofaniu i diagnostyka. Zgodny z Mo'Kick.
 // @author       Premiumsmart
