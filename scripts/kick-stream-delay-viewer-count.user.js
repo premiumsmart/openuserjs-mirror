@@ -2,7 +2,7 @@
 // @name         Kick Stream Delay & Viewer Count
 // @name:pl      Kick.com - Wycinanie klipów (16:9/9:16), opóźnienie transmisji i ukryci widzowie
 // @namespace    http://tampermonkey.net/
-// @version      1.3.1.18
+// @version      1.3.1.20
 // @description  Local 16:9 & 9:16 MP4 clip downloader (WebGL2/WebCodecs GPU, no publishing, no watermark), stream latency, hidden viewer counts, rewind pause, diagnostics and volume/quality memory. Mo'Kick compatible.
 // @description:pl Lokalne wycinanie i pobieranie klipów 16:9/9:16 MP4 (WebGL2/WebCodecs GPU, bez publikacji i znaku wodnego), opóźnienie transmisji, ukryci widzowie, pauza przy cofaniu i diagnostyka. Zgodny z Mo'Kick.
 // @author       Premiumsmart
@@ -1315,7 +1315,13 @@ if (typeof module !== 'undefined' && module.exports) {
 const KickClipEncoder = (() => {
     'use strict';
 
-    const DEFAULT_CAM_RECT = Object.freeze({ x: 0.68, y: 0.53, w: 0.29, h: 0.42 });
+    const DEFAULT_CAM_RECTS = Object.freeze([
+        Object.freeze({ x: 0.68, y: 0.53, w: 0.29, h: 0.42 }),
+        Object.freeze({ x: 0.03, y: 0.53, w: 0.29, h: 0.42 }),
+        Object.freeze({ x: 0.68, y: 0.05, w: 0.29, h: 0.36 }),
+        Object.freeze({ x: 0.03, y: 0.05, w: 0.29, h: 0.36 })
+    ]);
+    const DEFAULT_CAM_RECT = DEFAULT_CAM_RECTS[0];
     const DEFAULT_GAME_RECT = Object.freeze({ x: 0.16, y: 0.06, w: 0.48, h: 0.78 });
 
     function clamp(value, min, max) {
@@ -1331,13 +1337,47 @@ const KickClipEncoder = (() => {
         return { x, y, w, h };
     }
 
+    function normalizeCamOrder(raw) {
+        if (Array.isArray(raw) && raw.length === 4) {
+            const set = new Set(raw.map(v => Number(v)));
+            if (set.size === 4 && [0, 1, 2, 3].every(i => set.has(i))) {
+                return raw.map(v => Number(v));
+            }
+        }
+        return [0, 1, 2, 3];
+    }
+
     function normalizeLayout(raw) {
         const src = raw && typeof raw === 'object' ? raw : {};
+        const camCount = Number.isInteger(src.camCount)
+            ? clamp(src.camCount, 0, 4)
+            : (src.cropMode === 'blur' || src.cropMode === 'crop' ? 0 : 1);
+        const zeroMode = ['contain', 'crop'].includes(src.zeroMode)
+            ? src.zeroMode
+            : (src.cropMode === 'crop' ? 'crop' : 'contain');
+        const camLayout = ['top', 'top-bottom'].includes(src.camLayout) ? src.camLayout : 'top';
+        const contentFit = ['cover', 'contain'].includes(src.contentFit) ? src.contentFit : 'cover';
+        const dockMode = ['dock', 'center'].includes(src.dockMode) ? src.dockMode : 'dock';
+        const bgFill = ['blur', 'black'].includes(src.bgFill) ? src.bgFill : 'blur';
+        const rawRects = Array.isArray(src.camRects) ? src.camRects : [];
+        const camRects = [0, 1, 2, 3].map(i => normalizeRect(
+            rawRects[i] || (i === 0 ? src.camRect : null),
+            DEFAULT_CAM_RECTS[i]
+        ));
         return {
-            cropMode: ['crop', 'blur', 'split'].includes(src.cropMode) ? src.cropMode : 'split',
+            cropMode: camCount === 0 ? (zeroMode === 'crop' ? 'crop' : 'blur') : 'split',
+            camCount,
+            zeroMode,
+            camLayout,
+            contentFit,
+            dockMode,
+            bgFill,
             cropPos: clamp(Number.isFinite(src.cropPos) ? src.cropPos : 50, 0, 100),
-            splitRatio: clamp(Number.isFinite(src.splitRatio) ? src.splitRatio : 38, 28, 50),
-            camRect: normalizeRect(src.camRect, DEFAULT_CAM_RECT),
+            splitRatio: clamp(Number.isFinite(src.splitRatio) ? src.splitRatio : 38, 25, 55),
+            splitLR: clamp(Number.isFinite(src.splitLR) ? src.splitLR : 50, 35, 65),
+            camOrder: normalizeCamOrder(src.camOrder),
+            camRects,
+            camRect: { ...camRects[0] },
             gameRect: normalizeRect(src.gameRect, DEFAULT_GAME_RECT)
         };
     }
@@ -1356,6 +1396,19 @@ const KickClipEncoder = (() => {
         }
         const fitH = rw / targetRatio;
         return { x: rx, y: ry + (rh - fitH) / 2, w: rw, h: fitH };
+    }
+
+    // Wylicza docelowy prostokąt (w px) dopasowany metodą contain bez ucinania boków.
+    function computeContainDestRect(rect, srcW, srcH, dx, dy, dw, dh, alignMode = 'center') {
+        const boxRatio = Math.max(0.05, (rect.w * srcW) / Math.max(1, rect.h * srcH));
+        const targetRatio = Math.max(0.05, dw / Math.max(1, dh));
+        if (boxRatio > targetRatio) {
+            const th = dw / boxRatio;
+            const ty = alignMode === 'dock' ? dy : dy + (dh - th) / 2;
+            return { x: dx, y: ty, w: dw, h: th };
+        }
+        const tw = dh * boxRatio;
+        return { x: dx + (dw - tw) / 2, y: dy, w: tw, h: dh };
     }
 
     function makeCanvas(width, height) {
@@ -1462,11 +1515,47 @@ const KickClipEncoder = (() => {
 
         const fsRectFlip = fsRect;
 
-        let progRect, progBlur, progBlit;
+        // Finalny blit tla blur: lekkie podbicie nasycenia, przyciemnienie i winieta gora/dol
+        const fsBgBlit = `#version 300 es
+            precision mediump float;
+            uniform sampler2D uTex;
+            in vec2 vUv;
+            out vec4 fragColor;
+            void main() {
+                vec3 col = texture(uTex, clamp(vUv, 0.0, 1.0)).rgb;
+                float luma = dot(col, vec3(0.299, 0.587, 0.114));
+                col = mix(vec3(luma), col, 1.22) * 0.50;
+                float vigTop = mix(1.0, 0.72, smoothstep(0.72, 1.0, vUv.y));
+                float vigBot = mix(0.46, 1.0, smoothstep(0.0, 0.48, vUv.y));
+                fragColor = vec4(col * vigTop * vigBot, 1.0);
+            }
+        `;
+
+        // Miekki cien lub cienka linia 1 px pod/nad ostrym ekranem 16:9
+        const fsShadow = `#version 300 es
+            precision mediump float;
+            uniform vec4 uColor;
+            uniform float uMode;
+            in vec2 vUv;
+            out vec4 fragColor;
+            void main() {
+                float alpha = uColor.a;
+                if (uMode > 0.5 && uMode < 1.5) {
+                    alpha = uColor.a * pow(max(vUv.y, 0.0001), 2.2);
+                } else if (uMode >= 1.5) {
+                    alpha = uColor.a * pow(max(1.0 - vUv.y, 0.0001), 2.2);
+                }
+                fragColor = vec4(uColor.rgb, alpha);
+            }
+        `;
+
+        let progRect, progBlur, progBlit, progBgBlit, progShadow;
         try {
             progRect = linkProgram(gl, vs, fsRect);
             progBlur = linkProgram(gl, vsFlip, fsBlur);
             progBlit = linkProgram(gl, vsFlip, fsRectFlip);
+            progBgBlit = linkProgram(gl, vsFlip, fsBgBlit);
+            progShadow = linkProgram(gl, vsFlip, fsShadow);
         } catch {
             return null;
         }
@@ -1493,8 +1582,8 @@ const KickClipEncoder = (() => {
         };
 
         const srcTex = createTex(0, 0);
-        const blurW = Math.max(64, Math.round(width / 4));
-        const blurH = Math.max(64, Math.round(height / 4));
+        const blurW = Math.max(48, Math.round(width / 6));
+        const blurH = Math.max(84, Math.round(height / 6));
         const fboTexA = createTex(blurW, blurH);
         const fboTexB = createTex(blurW, blurH);
         const fboA = gl.createFramebuffer();
@@ -1516,11 +1605,26 @@ const KickClipEncoder = (() => {
             uv: gl.getUniformLocation(progBlur, 'uUvRect'),
             dim: gl.getUniformLocation(progBlur, 'uDim')
         };
-        const uBlit = {
-            tex: gl.getUniformLocation(progBlit, 'uTex'),
-            uv: gl.getUniformLocation(progBlit, 'uUvRect'),
-            dim: gl.getUniformLocation(progBlit, 'uDim')
+        const uBgBlit = {
+            tex: gl.getUniformLocation(progBgBlit, 'uTex')
         };
+        const uShadow = {
+            color: gl.getUniformLocation(progShadow, 'uColor'),
+            mode: gl.getUniformLocation(progShadow, 'uMode')
+        };
+
+        function drawBlendRect(x, y, w, h, r, g, b, a, mode) {
+            if (w <= 0 || h <= 0) return;
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            gl.viewport(Math.round(x), Math.round(height - y - h), Math.round(w), Math.round(h));
+            gl.enable(gl.BLEND);
+            gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+            gl.useProgram(progShadow);
+            gl.uniform4f(uShadow.color, r, g, b, a);
+            gl.uniform1f(uShadow.mode, mode);
+            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+            gl.disable(gl.BLEND);
+        }
 
         function drawQuad(x, y, w, h, uvX, uvY, uvW, uvH, dim = 1) {
             // W WebGL viewport y=0 jest na dole
@@ -1534,6 +1638,122 @@ const KickClipEncoder = (() => {
             gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
         }
 
+        function drawSeparator(x, y, w, h) {
+            gl.enable(gl.SCISSOR_TEST);
+            gl.scissor(Math.round(x), Math.max(0, Math.round(height - y - h)), Math.round(w), Math.round(h));
+            gl.clearColor(0.047, 0.063, 0.055, 1);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+            gl.disable(gl.SCISSOR_TEST);
+        }
+
+        function drawBackground(srcW, srcH, bgFill) {
+            if (bgFill === 'black') {
+                gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+                gl.viewport(0, 0, width, height);
+                gl.clearColor(0.02, 0.027, 0.024, 1);
+                gl.clear(gl.COLOR_BUFFER_BIT);
+                return;
+            }
+            const bgRect = computeCoverSourceRect({ x: 0, y: 0, w: 1, h: 1 }, srcW, srcH, width, height);
+            gl.useProgram(progBlur);
+            gl.activeTexture(gl.TEXTURE0);
+            gl.uniform1i(uBlur.tex, 0);
+            gl.uniform1f(uBlur.dim, 1.0);
+
+            // Runda 1 H: src -> fboA
+            gl.bindFramebuffer(gl.FRAMEBUFFER, fboA);
+            gl.viewport(0, 0, blurW, blurH);
+            gl.bindTexture(gl.TEXTURE_2D, srcTex);
+            gl.uniform4f(uBlur.uv, bgRect.x / srcW, bgRect.y / srcH, bgRect.w / srcW, bgRect.h / srcH);
+            gl.uniform2f(uBlur.dir, 1.6 / blurW, 0);
+            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+            // Runda 1 V: fboA -> fboB
+            gl.bindFramebuffer(gl.FRAMEBUFFER, fboB);
+            gl.viewport(0, 0, blurW, blurH);
+            gl.bindTexture(gl.TEXTURE_2D, fboTexA);
+            gl.uniform4f(uBlur.uv, 0, 0, 1, 1);
+            gl.uniform2f(uBlur.dir, 0, 1.6 / blurH);
+            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+            // Runda 2 H: fboB -> fboA (jedwabisty blur bez pasow)
+            gl.bindFramebuffer(gl.FRAMEBUFFER, fboA);
+            gl.viewport(0, 0, blurW, blurH);
+            gl.bindTexture(gl.TEXTURE_2D, fboTexB);
+            gl.uniform2f(uBlur.dir, 2.8 / blurW, 0);
+            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+            // Runda 2 V: fboA -> fboB
+            gl.bindFramebuffer(gl.FRAMEBUFFER, fboB);
+            gl.viewport(0, 0, blurW, blurH);
+            gl.bindTexture(gl.TEXTURE_2D, fboTexA);
+            gl.uniform2f(uBlur.dir, 0, 2.8 / blurH);
+            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+            // Finalny blit na ekran z nasyceniem 1.22x, przyciemnieniem 0.50 i winieta
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            gl.viewport(0, 0, width, height);
+            gl.useProgram(progBgBlit);
+            gl.bindTexture(gl.TEXTURE_2D, fboTexB);
+            gl.uniform1i(uBgBlit.tex, 0);
+            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        }
+
+        function drawCoverQuad(rect, srcW, srcH, dx, dy, dw, dh) {
+            const s = computeCoverSourceRect(rect, srcW, srcH, dw, dh);
+            drawQuad(dx, dy, dw, dh, s.x / srcW, s.y / srcH, s.w / srcW, s.h / srcH, 1);
+        }
+
+        function drawContainQuad(rect, srcW, srcH, dx, dy, dw, dh, bgFill, alignMode) {
+            const fit = computeContainDestRect(rect, srcW, srcH, dx, dy, dw, dh, alignMode);
+            if (bgFill === 'blur') {
+                const shBot = Math.max(14, Math.round(height * 0.042));
+                drawBlendRect(fit.x, fit.y + fit.h, fit.w, shBot, 0, 0, 0, 0.74, 1.0);
+                if (alignMode !== 'dock' && fit.y > 2) {
+                    const shTop = Math.max(10, Math.round(height * 0.024));
+                    const topH = Math.min(shTop, fit.y);
+                    drawBlendRect(fit.x, Math.max(0, fit.y - topH), fit.w, topH, 0, 0, 0, 0.52, 2.0);
+                }
+            }
+            drawQuad(fit.x, fit.y, fit.w, fit.h, rect.x, rect.y, rect.w, rect.h, 1);
+            const la = bgFill === 'blur' ? 0.14 : 0.08;
+            drawBlendRect(fit.x, fit.y + fit.h - 1, fit.w, 1, 1, 1, 1, la, 0.0);
+            if (alignMode !== 'dock' && fit.y > 1) {
+                drawBlendRect(fit.x, fit.y, fit.w, 1, 1, 1, 1, la, 0.0);
+            }
+        }
+
+        function drawCamStrip(indices, camRects, srcW, srcH, dx, dy, dw, dh, splitLR) {
+            const n = indices.length;
+            if (n === 0) return;
+            if (n === 1) {
+                drawCoverQuad(camRects[indices[0]], srcW, srcH, dx, dy, dw, dh);
+            } else if (n === 2) {
+                const leftW = Math.round((dw * splitLR) / 100);
+                const rightW = dw - leftW;
+                drawCoverQuad(camRects[indices[0]], srcW, srcH, dx, dy, leftW, dh);
+                drawCoverQuad(camRects[indices[1]], srcW, srcH, dx + leftW, dy, rightW, dh);
+                drawSeparator(dx + leftW - 1, dy, 2, dh);
+            } else if (n === 3) {
+                const colW = Math.floor(dw / 3);
+                for (let i = 0; i < 3; i++) {
+                    const cx = dx + i * colW;
+                    const cw = i === 2 ? dw - i * colW : colW;
+                    drawCoverQuad(camRects[indices[i]], srcW, srcH, cx, dy, cw, dh);
+                    if (i > 0) drawSeparator(cx - 1, dy, 2, dh);
+                }
+            } else {
+                const hw = Math.floor(dw / 2);
+                const hh = Math.floor(dh / 2);
+                drawCoverQuad(camRects[indices[0]], srcW, srcH, dx, dy, hw, hh);
+                drawCoverQuad(camRects[indices[1]], srcW, srcH, dx + hw, dy, dw - hw, hh);
+                drawCoverQuad(camRects[indices[2]], srcW, srcH, dx, dy + hh, hw, dh - hh);
+                drawCoverQuad(camRects[indices[3]], srcW, srcH, dx + hw, dy + hh, dw - hw, dh - hh);
+                drawSeparator(dx + hw - 1, dy, 2, dh);
+                drawSeparator(dx, dy + hh - 1, dw, 2);
+            }
+        }
+
         function draw(source, srcW, srcH, rawLayout) {
             const layout = normalizeLayout(rawLayout);
             gl.bindVertexArray(vao);
@@ -1545,62 +1765,55 @@ const KickClipEncoder = (() => {
             gl.bindFramebuffer(gl.FRAMEBUFFER, null);
             gl.disable(gl.SCISSOR_TEST);
 
-            if (layout.cropMode === 'crop') {
-                const targetRatio = width / height;
-                const cropW = Math.min(srcW, srcH * targetRatio);
-                const maxX = Math.max(0, srcW - cropW);
-                const sx = maxX * (layout.cropPos / 100);
-                drawQuad(0, 0, width, height, sx / srcW, 0, cropW / srcW, 1, 1);
-            } else if (layout.cropMode === 'blur') {
-                // Przebieg 1: pokrycie tla do FBO A (z przycieciem cover 9:16 i rozmyciem poziomym)
-                const bgRect = computeCoverSourceRect({ x: 0, y: 0, w: 1, h: 1 }, srcW, srcH, width, height);
-                gl.bindFramebuffer(gl.FRAMEBUFFER, fboA);
-                gl.viewport(0, 0, blurW, blurH);
-                gl.useProgram(progBlur);
-                gl.bindTexture(gl.TEXTURE_2D, srcTex);
-                gl.uniform1i(uBlur.tex, 0);
-                gl.uniform4f(uBlur.uv, bgRect.x / srcW, bgRect.y / srcH, bgRect.w / srcW, bgRect.h / srcH);
-                gl.uniform2f(uBlur.dir, 2.2 / blurW, 0);
-                gl.uniform1f(uBlur.dim, 1.0);
-                gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-
-                // Przebieg 2: rozmycie pionowe do FBO B
-                gl.bindFramebuffer(gl.FRAMEBUFFER, fboB);
-                gl.viewport(0, 0, blurW, blurH);
-                gl.bindTexture(gl.TEXTURE_2D, fboTexA);
-                gl.uniform4f(uBlur.uv, 0, 0, 1, 1);
-                gl.uniform2f(uBlur.dir, 0, 2.2 / blurH);
-                gl.uniform1f(uBlur.dim, 0.56);
-                gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-
-                // Przebieg 3: rozmyte tlo na ekran
-                gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-                gl.viewport(0, 0, width, height);
-                gl.useProgram(progBlit);
-                gl.bindTexture(gl.TEXTURE_2D, fboTexB);
-                gl.uniform1i(uBlit.tex, 0);
-                gl.uniform4f(uBlit.uv, 0, 0, 1, 1);
-                gl.uniform1f(uBlit.dim, 1.0);
-                gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-
-                // Ostry pelny kadr 16:9 na srodku
-                const fitH = Math.min(height, width * (srcH / srcW));
-                const fitY = (height - fitH) / 2;
-                drawQuad(0, fitY, width, fitH, 0, 0, 1, 1, 1);
+            if (layout.camCount === 0) {
+                if (layout.zeroMode === 'crop') {
+                    const targetRatio = width / height;
+                    const cropW = Math.min(srcW, srcH * targetRatio);
+                    const maxX = Math.max(0, srcW - cropW);
+                    const sx = maxX * (layout.cropPos / 100);
+                    drawQuad(0, 0, width, height, sx / srcW, 0, cropW / srcW, 1, 1);
+                } else {
+                    drawBackground(srcW, srcH, layout.bgFill);
+                    drawContainQuad({ x: 0, y: 0, w: 1, h: 1 }, srcW, srcH, 0, 0, width, height, layout.bgFill, 'center');
+                }
             } else {
-                // Split: gora kamerka, dol gra
-                const camH = Math.round((height * layout.splitRatio) / 100);
-                const gameH = height - camH;
-                const camSrc = computeCoverSourceRect(layout.camRect, srcW, srcH, width, camH);
-                const gameSrc = computeCoverSourceRect(layout.gameRect, srcW, srcH, width, gameH);
-                drawQuad(0, 0, width, camH, camSrc.x / srcW, camSrc.y / srcH, camSrc.w / srcW, camSrc.h / srcH, 1);
-                drawQuad(0, camH, width, gameH, gameSrc.x / srcW, gameSrc.y / srcH, gameSrc.w / srcW, gameSrc.h / srcH, 1);
-                // Cienki separator 2 px miedzy kamerka a gra
-                gl.enable(gl.SCISSOR_TEST);
-                gl.scissor(0, Math.max(0, gameH - 1), width, 2);
-                gl.clearColor(0.06, 0.08, 0.07, 1);
-                gl.clear(gl.COLOR_BUFFER_BIT);
-                gl.disable(gl.SCISSOR_TEST);
+                const activeCams = layout.camOrder.slice(0, layout.camCount);
+                if (layout.camLayout === 'top' || layout.camCount === 1) {
+                    const camH = Math.round((height * layout.splitRatio) / 100);
+                    const bodyH = height - camH;
+                    if (layout.contentFit === 'contain') {
+                        drawBackground(srcW, srcH, layout.bgFill);
+                        if (layout.dockMode === 'dock') {
+                            drawContainQuad(layout.gameRect, srcW, srcH, 0, camH, width, bodyH, layout.bgFill, 'dock');
+                            drawCamStrip(activeCams, layout.camRects, srcW, srcH, 0, 0, width, camH, layout.splitLR);
+                        } else {
+                            drawCamStrip(activeCams, layout.camRects, srcW, srcH, 0, 0, width, camH, layout.splitLR);
+                            drawContainQuad(layout.gameRect, srcW, srcH, 0, camH, width, bodyH, layout.bgFill, 'center');
+                        }
+                        drawSeparator(0, camH - 1, width, 2);
+                    } else {
+                        drawCamStrip(activeCams, layout.camRects, srcW, srcH, 0, 0, width, camH, layout.splitLR);
+                        drawCoverQuad(layout.gameRect, srcW, srcH, 0, camH, width, bodyH);
+                        drawSeparator(0, camH - 1, width, 2);
+                    }
+                } else {
+                    const topCams = layout.camCount === 2 ? [activeCams[0]] : activeCams.slice(0, 2);
+                    const botCams = layout.camCount === 2 ? [activeCams[1]] : activeCams.slice(2);
+                    const totalCamH = Math.round((height * clamp(layout.splitRatio + 12, 34, 68)) / 100);
+                    const topH = Math.round(totalCamH / 2);
+                    const botH = totalCamH - topH;
+                    const midH = height - topH - botH;
+                    drawBackground(srcW, srcH, layout.bgFill);
+                    if (layout.contentFit === 'contain') {
+                        drawContainQuad(layout.gameRect, srcW, srcH, 0, topH, width, midH, layout.bgFill, 'center');
+                    } else {
+                        drawCoverQuad(layout.gameRect, srcW, srcH, 0, topH, width, midH);
+                    }
+                    drawCamStrip(topCams, layout.camRects, srcW, srcH, 0, 0, width, topH, layout.splitLR);
+                    drawCamStrip(botCams, layout.camRects, srcW, srcH, 0, topH + midH, width, botH, layout.splitLR);
+                    drawSeparator(0, topH - 1, width, 2);
+                    drawSeparator(0, topH + midH - 1, width, 2);
+                }
             }
             gl.flush();
         }
@@ -1616,6 +1829,8 @@ const KickClipEncoder = (() => {
             gl.deleteProgram(progRect);
             gl.deleteProgram(progBlur);
             gl.deleteProgram(progBlit);
+            gl.deleteProgram(progBgBlit);
+            gl.deleteProgram(progShadow);
         }
 
         return { mode: 'webgl2', canvas, draw, dispose };
@@ -1624,32 +1839,148 @@ const KickClipEncoder = (() => {
     function createCanvas2DRenderer(canvas, width, height) {
         const ctx = canvas.getContext('2d', { alpha: false });
         if (!ctx) throw new Error('Cannot initialize 2D or WebGL2 canvas context.');
-        function draw(source, srcW, srcH, rawLayout) {
-            const layout = normalizeLayout(rawLayout);
+        const blurBufA = makeCanvas(160, 284);
+        const blurCtxA = blurBufA.getContext('2d');
+        const blurBufB = makeCanvas(160, 284);
+        const blurCtxB = blurBufB.getContext('2d');
+
+        function drawBackground(source, srcW, srcH, bgFill) {
             ctx.fillStyle = '#050706';
             ctx.fillRect(0, 0, width, height);
-            if (layout.cropMode === 'crop') {
-                const targetRatio = width / height;
-                const cropW = Math.min(srcW, srcH * targetRatio);
-                const sx = Math.max(0, srcW - cropW) * (layout.cropPos / 100);
-                ctx.drawImage(source, sx, 0, cropW, srcH, 0, 0, width, height);
-            } else if (layout.cropMode === 'blur') {
-                const bg = computeCoverSourceRect({ x: 0, y: 0, w: 1, h: 1 }, srcW, srcH, width, height);
+            if (bgFill === 'black') return;
+            const bg = computeCoverSourceRect({ x: 0, y: 0, w: 1, h: 1 }, srcW, srcH, blurBufA.width, blurBufA.height);
+            blurCtxA.clearRect(0, 0, blurBufA.width, blurBufA.height);
+            blurCtxA.save();
+            blurCtxA.filter = 'blur(12px) saturate(1.25) brightness(0.48)';
+            blurCtxA.drawImage(source, bg.x, bg.y, bg.w, bg.h, -24, -24, blurBufA.width + 48, blurBufA.height + 48);
+            blurCtxA.restore();
+
+            blurCtxB.clearRect(0, 0, blurBufB.width, blurBufB.height);
+            blurCtxB.save();
+            blurCtxB.filter = 'blur(6px)';
+            blurCtxB.drawImage(blurBufA, 0, 0, blurBufB.width, blurBufB.height);
+            blurCtxB.restore();
+
+            ctx.drawImage(blurBufB, 0, 0, width, height);
+            const vig = ctx.createLinearGradient(0, 0, 0, height);
+            vig.addColorStop(0, 'rgba(0,0,0,0.30)');
+            vig.addColorStop(0.55, 'rgba(0,0,0,0.14)');
+            vig.addColorStop(1, 'rgba(0,0,0,0.56)');
+            ctx.fillStyle = vig;
+            ctx.fillRect(0, 0, width, height);
+        }
+
+        function drawCover2D(source, rect, srcW, srcH, dx, dy, dw, dh) {
+            const s = computeCoverSourceRect(rect, srcW, srcH, dw, dh);
+            ctx.drawImage(source, s.x, s.y, s.w, s.h, dx, dy, dw, dh);
+        }
+
+        function drawContain2D(source, rect, srcW, srcH, dx, dy, dw, dh, bgFill, alignMode) {
+            const fit = computeContainDestRect(rect, srcW, srcH, dx, dy, dw, dh, alignMode);
+            if (bgFill === 'blur') {
                 ctx.save();
-                ctx.filter = 'blur(18px) brightness(0.56)';
-                ctx.drawImage(source, bg.x, bg.y, bg.w, bg.h, -24, -24, width + 48, height + 48);
+                ctx.shadowColor = 'rgba(0,0,0,0.72)';
+                ctx.shadowBlur = 22;
+                ctx.shadowOffsetY = 6;
+                ctx.fillStyle = '#050706';
+                ctx.fillRect(fit.x, fit.y, fit.w, fit.h);
                 ctx.restore();
-                const fitH = Math.min(height, width * (srcH / srcW));
-                ctx.drawImage(source, 0, 0, srcW, srcH, 0, (height - fitH) / 2, width, fitH);
+            }
+            ctx.drawImage(
+                source,
+                rect.x * srcW, rect.y * srcH, rect.w * srcW, rect.h * srcH,
+                fit.x, fit.y, fit.w, fit.h
+            );
+            ctx.strokeStyle = bgFill === 'blur' ? 'rgba(255,255,255,0.14)' : 'rgba(255,255,255,0.08)';
+            ctx.lineWidth = 1;
+            ctx.strokeRect(fit.x + 0.5, fit.y + 0.5, fit.w - 1, fit.h - 1);
+        }
+
+        function drawCamStrip2D(source, indices, camRects, srcW, srcH, dx, dy, dw, dh, splitLR) {
+            const n = indices.length;
+            if (n === 0) return;
+            ctx.fillStyle = '#0c100e';
+            if (n === 1) {
+                drawCover2D(source, camRects[indices[0]], srcW, srcH, dx, dy, dw, dh);
+            } else if (n === 2) {
+                const leftW = Math.round((dw * splitLR) / 100);
+                const rightW = dw - leftW;
+                drawCover2D(source, camRects[indices[0]], srcW, srcH, dx, dy, leftW, dh);
+                drawCover2D(source, camRects[indices[1]], srcW, srcH, dx + leftW, dy, rightW, dh);
+                ctx.fillRect(dx + leftW - 1, dy, 2, dh);
+            } else if (n === 3) {
+                const colW = Math.floor(dw / 3);
+                for (let i = 0; i < 3; i++) {
+                    const cx = dx + i * colW;
+                    const cw = i === 2 ? dw - i * colW : colW;
+                    drawCover2D(source, camRects[indices[i]], srcW, srcH, cx, dy, cw, dh);
+                    if (i > 0) ctx.fillRect(cx - 1, dy, 2, dh);
+                }
             } else {
+                const hw = Math.floor(dw / 2);
+                const hh = Math.floor(dh / 2);
+                drawCover2D(source, camRects[indices[0]], srcW, srcH, dx, dy, hw, hh);
+                drawCover2D(source, camRects[indices[1]], srcW, srcH, dx + hw, dy, dw - hw, hh);
+                drawCover2D(source, camRects[indices[2]], srcW, srcH, dx, dy + hh, hw, dh - hh);
+                drawCover2D(source, camRects[indices[3]], srcW, srcH, dx + hw, dy + hh, dw - hw, dh - hh);
+                ctx.fillRect(dx + hw - 1, dy, 2, dh);
+                ctx.fillRect(dx, dy + hh - 1, dw, 2);
+            }
+        }
+
+        function draw(source, srcW, srcH, rawLayout) {
+            const layout = normalizeLayout(rawLayout);
+            if (layout.camCount === 0) {
+                if (layout.zeroMode === 'crop') {
+                    const targetRatio = width / height;
+                    const cropW = Math.min(srcW, srcH * targetRatio);
+                    const sx = Math.max(0, srcW - cropW) * (layout.cropPos / 100);
+                    ctx.drawImage(source, sx, 0, cropW, srcH, 0, 0, width, height);
+                } else {
+                    drawBackground(source, srcW, srcH, layout.bgFill);
+                    drawContain2D(source, { x: 0, y: 0, w: 1, h: 1 }, srcW, srcH, 0, 0, width, height, layout.bgFill, 'center');
+                }
+                return;
+            }
+            const activeCams = layout.camOrder.slice(0, layout.camCount);
+            if (layout.camLayout === 'top' || layout.camCount === 1) {
                 const camH = Math.round((height * layout.splitRatio) / 100);
-                const gameH = height - camH;
-                const camSrc = computeCoverSourceRect(layout.camRect, srcW, srcH, width, camH);
-                const gameSrc = computeCoverSourceRect(layout.gameRect, srcW, srcH, width, gameH);
-                ctx.drawImage(source, camSrc.x, camSrc.y, camSrc.w, camSrc.h, 0, 0, width, camH);
-                ctx.drawImage(source, gameSrc.x, gameSrc.y, gameSrc.w, gameSrc.h, 0, camH, width, gameH);
-                ctx.fillStyle = '#101412';
-                ctx.fillRect(0, camH - 1, width, 2);
+                const bodyH = height - camH;
+                if (layout.contentFit === 'contain') {
+                    drawBackground(source, srcW, srcH, layout.bgFill);
+                    if (layout.dockMode === 'dock') {
+                        drawContain2D(source, layout.gameRect, srcW, srcH, 0, camH, width, bodyH, layout.bgFill, 'dock');
+                        drawCamStrip2D(source, activeCams, layout.camRects, srcW, srcH, 0, 0, width, camH, layout.splitLR);
+                    } else {
+                        drawCamStrip2D(source, activeCams, layout.camRects, srcW, srcH, 0, 0, width, camH, layout.splitLR);
+                        drawContain2D(source, layout.gameRect, srcW, srcH, 0, camH, width, bodyH, layout.bgFill, 'center');
+                    }
+                    ctx.fillStyle = '#0c100e';
+                    ctx.fillRect(0, camH - 1, width, 2);
+                } else {
+                    drawCamStrip2D(source, activeCams, layout.camRects, srcW, srcH, 0, 0, width, camH, layout.splitLR);
+                    drawCover2D(source, layout.gameRect, srcW, srcH, 0, camH, width, bodyH);
+                    ctx.fillStyle = '#0c100e';
+                    ctx.fillRect(0, camH - 1, width, 2);
+                }
+            } else {
+                const topCams = layout.camCount === 2 ? [activeCams[0]] : activeCams.slice(0, 2);
+                const botCams = layout.camCount === 2 ? [activeCams[1]] : activeCams.slice(2);
+                const totalCamH = Math.round((height * clamp(layout.splitRatio + 12, 34, 68)) / 100);
+                const topH = Math.round(totalCamH / 2);
+                const botH = totalCamH - topH;
+                const midH = height - topH - botH;
+                drawBackground(source, srcW, srcH, layout.bgFill);
+                if (layout.contentFit === 'contain') {
+                    drawContain2D(source, layout.gameRect, srcW, srcH, 0, topH, width, midH, layout.bgFill, 'center');
+                } else {
+                    drawCover2D(source, layout.gameRect, srcW, srcH, 0, topH, width, midH);
+                }
+                drawCamStrip2D(source, topCams, layout.camRects, srcW, srcH, 0, 0, width, topH, layout.splitLR);
+                drawCamStrip2D(source, botCams, layout.camRects, srcW, srcH, 0, topH + midH, width, botH, layout.splitLR);
+                ctx.fillStyle = '#0c100e';
+                ctx.fillRect(0, topH - 1, width, 2);
+                ctx.fillRect(0, topH + midH - 1, width, 2);
             }
         }
         return { mode: '2d', canvas, draw, dispose() {} };
@@ -1960,6 +2291,7 @@ const KickClipEncoder = (() => {
 
     return {
         DEFAULT_CAM_RECT,
+        DEFAULT_CAM_RECTS,
         DEFAULT_GAME_RECT,
         normalizeLayout,
         createGpuCompositor,
@@ -1982,11 +2314,30 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
     const WINDOW_SPAN_SEC = 120;
     const MIN_CLIP_SEC = 2;
     const MAX_CLIP_SEC = 180;
+    const CAM_COLORS = ['#f5a623', '#ff4fd8', '#ff6b4a', '#2dd4bf'];
+
+    const PLAY_SVG = '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 5v14l12-7z"/></svg>';
+    const PAUSE_SVG = '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4.5" height="14" rx="1.2"/><rect x="13.5" y="5" width="4.5" height="14" rx="1.2"/></svg>';
+    const PLAY_SM = '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 5v14l12-7z"/></svg>';
+    const PAUSE_SM = '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4.5" height="14" rx="1.2"/><rect x="13.5" y="5" width="4.5" height="14" rx="1.2"/></svg>';
+    const VOL_ON_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>';
+    const VOL_OFF_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M22 9l-6 6M16 9l6 6"/></svg>';
+
+    const cloneRects = list => list.map(r => ({ ...r }));
+
     const DEFAULT_LAYOUT = {
         aspect: '16:9',
-        cropMode: 'split',
+        camCount: 1,
+        zeroMode: 'contain',
         cropPos: 50,
+        camLayout: 'top',
+        contentFit: 'cover',
+        dockMode: 'dock',
+        bgFill: 'blur',
         splitRatio: 38,
+        splitLR: 50,
+        camOrder: [0, 1, 2, 3],
+        camRects: cloneRects(KickClipEncoder.DEFAULT_CAM_RECTS),
         camRect: { ...KickClipEncoder.DEFAULT_CAM_RECT },
         gameRect: { ...KickClipEncoder.DEFAULT_GAME_RECT },
         safeZones: true,
@@ -2000,33 +2351,51 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
             sourceReady: (slug, qual) => `Źródło: live/DVR kanału ${slug} · ${qual} · zero znaku wodnego`,
             sourceVod: (slug, qual) => `Źródło: VOD kanału ${slug} · ${qual} · zero znaku wodnego`,
             sourceNoDvr: 'Nie znaleziono nagrania DVR/VOD dla tego kanału (wyłączone VODy lub brak dostępu).',
-            sourceEncrypted: 'Strumień jest zaszyfrowany — nie można pobrać fragmentu.',
+            sourceEncrypted: 'Strumień jest zaszyfrowany - nie można pobrać fragmentu.',
             sourceError: 'Nie udało się wczytać listy segmentów z Kicka.',
             format169: '16:9 · Oryginał',
-            format169Hint: 'Szybki remux (~2–4 s)',
+            format169Hint: 'Szybki remux (~2-4 s)',
             format916: '9:16 · Telefon (Pion)',
             format916Hint: 'TikTok / Shorts / Reels',
-            modeCrop: 'Środek (Crop)',
-            modeCropHint: 'Przesuwaj ramkę',
-            modeBlur: 'Rozmyte tło',
-            modeBlurHint: 'Cały kadr 16:9',
-            modeSplit: 'Split (Kam+Gra)',
-            modeSplitHint: 'Góra kam · dół gra',
+            cam0: 'Bez kam', cam0h: '0 kamerek',
+            cam1: '1 kam', cam1h: 'Solo',
+            cam2: '2 kam', cam2h: 'Duo',
+            cam3: '3 kam', cam3h: 'Trio',
+            cam4: '4 kam', cam4h: 'Siatka',
             sourceCard: 'Kadr źródłowy 16:9',
             previewCard: 'Podgląd wyniku',
             hint169: 'Pełny obraz bez przycinania',
-            hintCrop: 'Przeciągnij ramkę kadru w lewo/prawo',
-            hintBlur: 'Rozmyte tło GPU (WebGL2) + pełny 16:9',
-            hintSplit: 'Przesuwaj i skaluj za rogi obie ramki',
+            hintCrop: 'Środek (Crop 9:16)',
+            hintZeroContain: bg => `Cały ekran (${bg === 'blur' ? 'Blur' : 'Czarne'})`,
+            hintMulti: (n, layout, fit) => `${n} kam (${layout === 'top-bottom' && n >= 2 ? 'Góra+Dół' : 'Góra'}) + ${fit === 'contain' ? 'Cały ekran' : 'Wypełnij'}`,
             tagCrop: 'Kadr 9:16',
-            tagGame: 'Gra (dół)',
-            tagCam: 'Kamerka',
-            cropPosLabel: 'Pozycja kadru',
-            splitRatioLabel: 'Udział kamerki (góra)',
-            safeZones: 'Strefy TikTok / Shorts',
+            tagGame: 'Ekran / Gra',
+            tagCam: idx => `Kam ${idx}`,
+            expandFullBtn: 'Rozciągnij 100%',
+            swapBtn: 'Zamień',
             resetLayout: 'Resetuj kadr',
-            method169: '<strong>Błyskawicznie (~2–4 s):</strong> oryginalna jakość bez przekodowania (lokalny remux TS do MP4 z ctts).',
-            method916Gpu: (fps) => `<strong>WebGL2 + WebCodecs GPU (${fps} fps):</strong> cały kadr i blur liczone na karcie graficznej, dźwięk AAC 1:1 bez przekodowania.`,
+            zeroModeLabel: 'Tryb bez kamerki',
+            zeroContain: 'Cały ekran', zeroContainH: 'bez ucinania',
+            zeroCrop: 'Środek', zeroCropH: 'Crop 9:16',
+            camLayoutLabel: 'Układ kamerek',
+            layoutTop: 'U góry razem',
+            layoutTopBottom: 'Góra + Dół',
+            contentFitLabel: 'Dopasowanie ekranu',
+            fitCover: 'Wypełnij', fitCoverH: 'przytnij boki',
+            fitContain: 'Cały ekran', fitContainH: 'bez ucinania',
+            dockModeLabel: 'Pozycja ekranu',
+            dockUnder: 'Doklej pod kamerkę',
+            dockCenter: 'Wyśrodkuj',
+            bgFillLabel: 'Tło wolnego miejsca',
+            bgBlur: 'Rozmyte tło', bgBlurH: 'Blur GPU + cień',
+            bgBlack: 'Czarne tło', bgBlackH: 'klasyczne',
+            cropPosLabel: 'Pozycja kadru',
+            splitRatioLabel: 'Wysokość kamerek',
+            splitRatioTBLabel: 'Udział kamerek (G+D)',
+            splitLRLabel: 'Proporcja L / P',
+            safeZones: 'Strefy TikTok / Shorts',
+            method169: '<strong>Błyskawicznie (~2-4 s):</strong> oryginalna jakość bez przekodowania (lokalny remux TS do MP4 z ctts).',
+            method916Gpu: (fps, desc) => `<strong>WebGL2 + WebCodecs GPU (${fps} fps):</strong> układ <strong>${desc}</strong>, dźwięk AAC 1:1.`,
             method916Fallback: '<strong>Tryb zgodności (MediaRecorder):</strong> ta przeglądarka nie ma sprzętowego WebCodecs H.264.',
             fromLabel: 'Od',
             toLabel: 'Do',
@@ -2035,11 +2404,13 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
             qualityLabel: 'Jakość:',
             fpsLabel: 'FPS:',
             fps30Label: '30 fps (2× szybciej)',
-            previewPlay: 'Podgląd fragmentu',
-            previewPause: 'Pauza podglądu',
-            previewLoading: 'Wczytywanie podglądu...',
+            previewPlay: 'Odtwórz',
+            previewPause: 'Pauza',
+            previewLoading: 'Wczytywanie...',
             previewMute: 'Wycisz podgląd',
             previewUnmute: 'Włącz dźwięk podglądu',
+            kbdHint: 'Spacja: Play/Pauza - strzałki: +/-1 s',
+            tlTitle: 'Kliknij aby przewinąć, przeciągnij środek aby przesunąć klip',
             downloadBtn: (sec, aspect) => `Pobierz MP4 (${Math.round(sec)} s · ${aspect})`,
             cancelBtn: 'Anuluj',
             closeTitle: 'Zamknij',
@@ -2064,33 +2435,51 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
             sourceReady: (slug, qual) => `Source: ${slug} live/DVR · ${qual} · no watermark`,
             sourceVod: (slug, qual) => `Source: ${slug} VOD · ${qual} · no watermark`,
             sourceNoDvr: 'No DVR/VOD recording found for this channel (VODs disabled or unavailable).',
-            sourceEncrypted: 'Stream is encrypted — fragment cannot be downloaded.',
+            sourceEncrypted: 'Stream is encrypted - fragment cannot be downloaded.',
             sourceError: 'Failed to load segment playlist from Kick.',
             format169: '16:9 · Original',
-            format169Hint: 'Fast remux (~2–4 s)',
+            format169Hint: 'Fast remux (~2-4 s)',
             format916: '9:16 · Vertical',
             format916Hint: 'TikTok / Shorts / Reels',
-            modeCrop: 'Center (Crop)',
-            modeCropHint: 'Drag frame',
-            modeBlur: 'Blurred bg',
-            modeBlurHint: 'Full 16:9 frame',
-            modeSplit: 'Split (Cam+Game)',
-            modeSplitHint: 'Cam top · game bottom',
+            cam0: 'No cam', cam0h: '0 cams',
+            cam1: '1 cam', cam1h: 'Solo',
+            cam2: '2 cams', cam2h: 'Duo',
+            cam3: '3 cams', cam3h: 'Trio',
+            cam4: '4 cams', cam4h: 'Grid',
             sourceCard: 'Source frame 16:9',
             previewCard: 'Output preview',
             hint169: 'Full frame without cropping',
-            hintCrop: 'Drag the crop box left or right',
-            hintBlur: 'GPU blurred background (WebGL2) + full 16:9',
-            hintSplit: 'Move and resize both boxes from corners',
+            hintCrop: 'Center (Crop 9:16)',
+            hintZeroContain: bg => `Full screen (${bg === 'blur' ? 'Blur' : 'Black'})`,
+            hintMulti: (n, layout, fit) => `${n} cam (${layout === 'top-bottom' && n >= 2 ? 'Top+Bot' : 'Top'}) + ${fit === 'contain' ? 'Full screen' : 'Fill'}`,
             tagCrop: '9:16 frame',
-            tagGame: 'Game (bottom)',
-            tagCam: 'Camera',
-            cropPosLabel: 'Crop position',
-            splitRatioLabel: 'Camera height (top)',
-            safeZones: 'TikTok / Shorts zones',
+            tagGame: 'Screen / Game',
+            tagCam: idx => `Cam ${idx}`,
+            expandFullBtn: 'Expand 100%',
+            swapBtn: 'Swap',
             resetLayout: 'Reset framing',
-            method169: '<strong>Instant (~2–4 s):</strong> original quality with no re-encoding (local TS to MP4 remux with ctts).',
-            method916Gpu: (fps) => `<strong>WebGL2 + WebCodecs GPU (${fps} fps):</strong> composited on GPU with original AAC audio copied 1:1.`,
+            zeroModeLabel: 'No-camera mode',
+            zeroContain: 'Full screen', zeroContainH: 'no crop',
+            zeroCrop: 'Center', zeroCropH: 'Crop 9:16',
+            camLayoutLabel: 'Camera layout',
+            layoutTop: 'Top together',
+            layoutTopBottom: 'Top + Bottom',
+            contentFitLabel: 'Screen fit',
+            fitCover: 'Fill', fitCoverH: 'crop sides',
+            fitContain: 'Full screen', fitContainH: 'no crop',
+            dockModeLabel: 'Screen position',
+            dockUnder: 'Dock under cam',
+            dockCenter: 'Center',
+            bgFillLabel: 'Background fill',
+            bgBlur: 'Blurred bg', bgBlurH: 'GPU Blur + shadow',
+            bgBlack: 'Black bg', bgBlackH: 'clean',
+            cropPosLabel: 'Crop position',
+            splitRatioLabel: 'Camera height',
+            splitRatioTBLabel: 'Cameras share (T+B)',
+            splitLRLabel: 'L / R balance',
+            safeZones: 'TikTok / Shorts zones',
+            method169: '<strong>Instant (~2-4 s):</strong> original quality with no re-encoding (local TS to MP4 remux with ctts).',
+            method916Gpu: (fps, desc) => `<strong>WebGL2 + WebCodecs GPU (${fps} fps):</strong> <strong>${desc}</strong> layout, AAC audio 1:1.`,
             method916Fallback: '<strong>Compatibility mode (MediaRecorder):</strong> this browser lacks hardware WebCodecs H.264.',
             fromLabel: 'From',
             toLabel: 'To',
@@ -2099,11 +2488,13 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
             qualityLabel: 'Quality:',
             fpsLabel: 'FPS:',
             fps30Label: '30 fps (2× faster)',
-            previewPlay: 'Preview range',
-            previewPause: 'Pause preview',
-            previewLoading: 'Loading preview...',
+            previewPlay: 'Play',
+            previewPause: 'Pause',
+            previewLoading: 'Loading...',
             previewMute: 'Mute preview',
             previewUnmute: 'Unmute preview',
+            kbdHint: 'Space: Play/Pause - arrows: +/-1 s',
+            tlTitle: 'Click to seek, drag the green selection to shift the clip',
             downloadBtn: (sec, aspect) => `Download MP4 (${Math.round(sec)} s · ${aspect})`,
             cancelBtn: 'Cancel',
             closeTitle: 'Close',
@@ -2135,15 +2526,15 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
             position: fixed; inset: 0; z-index: 2147483640;
             background: rgba(3, 6, 5, .56);
             backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
-            display: flex; align-items: center; justify-content: center; padding: 16px;
+            display: flex; align-items: center; justify-content: center; padding: 12px;
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
-            font-size: 13px; color: #f3f6f4; line-height: 1.38;
+            font-size: 13px; color: #f3f6f4; line-height: 1.34;
         }
         .sheet {
-            width: min(880px, 100%); max-height: calc(100vh - 24px);
-            display: flex; flex-direction: column; gap: 8px;
-            padding: 13px 16px 13px; border-radius: 28px;
-            background: rgba(18, 21, 22, .76);
+            width: min(940px, 100%); max-height: calc(100vh - 24px);
+            display: flex; flex-direction: column; gap: 7px;
+            padding: 11px 14px 12px; border-radius: 26px;
+            background: rgba(18, 21, 22, .78);
             backdrop-filter: blur(42px) saturate(1.65) brightness(.94);
             -webkit-backdrop-filter: blur(42px) saturate(1.65) brightness(.94);
             box-shadow: inset 0 0 0 .75px rgba(255,255,255,.26), inset 0 1px 0 rgba(255,255,255,.36),
@@ -2156,146 +2547,233 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
             to { opacity: 1; transform: none; }
         }
         .grab { display: none; width: 40px; height: 4.5px; border-radius: 999px; background: rgba(255,255,255,.28); margin: 0 auto 2px; flex: none; }
-        .head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-        .title-wrap { display: flex; align-items: center; gap: 10px; min-width: 0; }
-        .icon-box { width: 34px; height: 34px; border-radius: 11px; display: grid; place-items: center;
+        .head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex: none; }
+        .title-wrap { display: flex; align-items: center; gap: 9px; min-width: 0; }
+        .icon-box { width: 32px; height: 32px; border-radius: 10px; display: grid; place-items: center;
             background: rgba(83,252,24,.16); border: 1px solid rgba(83,252,24,.44); color: #53fc18; flex: none; }
-        .head h3 { margin: 0; font-size: 15.5px; font-weight: 750; letter-spacing: -.3px; }
-        .head p { margin: 1px 0 0; font-size: 11.2px; color: rgba(255,255,255,.62); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-        .close { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center;
-            background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.16); color: rgba(255,255,255,.8); font-size: 17px; flex: none; }
+        .head h3 { margin: 0; font-size: 14.8px; font-weight: 750; letter-spacing: -.3px; }
+        .head p { margin: 1px 0 0; font-size: 10.8px; color: rgba(255,255,255,.62); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .close { width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center;
+            background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.16); color: rgba(255,255,255,.8); font-size: 16px; flex: none; }
         .close:hover { background: rgba(255,255,255,.16); color: #fff; }
-        .scroll { display: flex; flex-direction: column; gap: 8px; flex: none; }
+        .scroll { display: flex; flex-direction: column; gap: 7px; flex: none; }
         .seg-bar { position: relative; display: grid; grid-template-columns: repeat(var(--seg-n, 2), minmax(0, 1fr));
-            gap: 3px; padding: 4px; border-radius: 999px; background: rgba(153,153,153,.16);
+            gap: 3px; padding: 3px; border-radius: 999px; background: rgba(153,153,153,.16);
             border: 1px solid rgba(255,255,255,.15); box-shadow: inset 0 1px 0 rgba(255,255,255,.1);
             touch-action: none; user-select: none; -webkit-user-select: none; isolation: isolate; }
-        .seg-lens { position: absolute; top: 4px; bottom: 4px; left: 4px;
-            width: calc((100% - 8px - (var(--seg-n, 2) - 1) * 3px) / var(--seg-n, 2));
-            border-radius: 999px; background: rgba(120,120,128,.42); border: 1px solid rgba(255,255,255,.28);
+        .seg-bar.compact .seg-item { min-height: 26px; font-size: 10.6px; padding: 2px 6px; }
+        .seg-bar.compact .seg-item small { font-size: 8.8px; }
+        .seg-lens { position: absolute; top: 3px; bottom: 3px; left: 3px;
+            width: calc((100% - 6px - (var(--seg-n, 2) - 1) * 3px) / var(--seg-n, 2));
+            border-radius: 999px; background: rgba(120,120,128,.44); border: 1px solid rgba(255,255,255,.28);
             box-shadow: inset 0 1px 0 rgba(255,255,255,.28), 0 4px 12px rgba(0,0,0,.3);
             z-index: 0; pointer-events: none; transition: transform .36s cubic-bezier(.34,1.46,.5,1); }
         .seg-lens.dragging { transition: none; z-index: 3; background: rgba(255,255,255,.11); border-color: rgba(255,255,255,.62);
             box-shadow: inset 0 0 0 .5px rgba(255,255,255,.65), inset 3px 0 4px -2px rgba(255,90,90,.55),
-                inset -3px 0 4px -2px rgba(90,175,255,.55), 0 10px 24px rgba(0,0,0,.45); }
+                inset -3px 0 4px -2px rgba(180,220,255,.45), 0 10px 24px rgba(0,0,0,.45); }
         .seg-item { position: relative; z-index: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
-            min-height: 32px; padding: 3px 8px; border-radius: 999px; font-size: 12px; font-weight: 600;
+            min-height: 29px; padding: 2px 7px; border-radius: 999px; font-size: 11.4px; font-weight: 600;
             color: rgba(255,255,255,.84); white-space: nowrap; transition: color .16s ease, transform .18s ease; }
-        .seg-item small { font-size: 9.8px; color: rgba(255,255,255,.56); font-weight: 500; }
+        .seg-item small { font-size: 9.2px; color: rgba(255,255,255,.55); font-weight: 500; }
         .seg-item[aria-selected="true"], .seg-item.pod { color: #53fc18; }
-        .seg-item[aria-selected="true"] small, .seg-item.pod small { color: rgba(255,255,255,.85); }
-        .grid { display: grid; grid-template-columns: minmax(0, 1.38fr) minmax(248px, 1fr); gap: 12px; align-items: start; }
-        .card { border-radius: 18px; padding: 9px 11px; background: rgba(255,255,255,.06);
+        .seg-item[aria-selected="true"] small, .seg-item.pod small { color: rgba(255,255,255,.86); }
+        .grid { display: grid; grid-template-columns: minmax(0, 1.48fr) minmax(248px, 1fr); gap: 10px; align-items: stretch; }
+        .card { border-radius: 17px; padding: 8px 10px; background: rgba(255,255,255,.06);
             border: 1px solid rgba(255,255,255,.14); box-shadow: inset 0 1px 0 rgba(255,255,255,.18); }
-        .card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 7px;
-            font-size: 10.5px; font-weight: 700; letter-spacing: .6px; text-transform: uppercase; color: rgba(255,255,255,.58); }
-        .card-head .badge { color: #53fc18; text-transform: none; letter-spacing: .1px; font-size: 10.8px; text-align: right; }
-        .card-actions { display: flex; align-items: center; gap: 6px; }
-        .mini-link { font-size: 10.5px; font-weight: 650; color: rgba(255,255,255,.72); padding: 1.5px 7px;
-            border-radius: 999px; background: rgba(255,255,255,.07); border: 1px solid rgba(255,255,255,.12); text-transform: none; }
-        .mini-link:hover { color: #fff; background: rgba(255,255,255,.13); }
-        .source-stage { position: relative; width: 100%; max-width: 392px; margin: 0 auto; aspect-ratio: 16 / 9;
-            border-radius: 13px; overflow: hidden; background: #060908; border: 1px solid rgba(255,255,255,.12);
+        .card-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 6px;
+            font-size: 10px; font-weight: 700; letter-spacing: .55px; text-transform: uppercase; color: rgba(255,255,255,.58); flex-wrap: wrap; }
+        .card-head .badge { color: #53fc18; text-transform: none; letter-spacing: .1px; font-size: 10.3px; }
+        .card-actions { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+        .mini-link { font-size: 10px; font-weight: 650; color: rgba(255,255,255,.82); padding: 1.5px 7px;
+            border-radius: 999px; background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.14); text-transform: none; letter-spacing: 0; }
+        .mini-link:hover { color: #fff; background: rgba(255,255,255,.15); }
+        .mini-link.accent { color: #081504; background: #53fc18; border-color: #53fc18; }
+        .mini-link.accent:hover { filter: brightness(1.06); color: #081504; }
+        .source-stage { position: relative; width: 100%; max-width: 388px; margin: 0 auto; aspect-ratio: 16 / 9;
+            border-radius: 12px; overflow: hidden; background: #060908; border: 1px solid rgba(255,255,255,.14);
             user-select: none; touch-action: none; }
         .source-stage canvas { width: 100%; height: 100%; display: block; }
-        .crop-box { position: absolute; top: 0; bottom: 0; border: 2px solid #53fc18; border-radius: 9px;
-            box-shadow: 0 0 0 9999px rgba(0,0,0,.56); cursor: ew-resize; display: flex; align-items: flex-start; justify-content: center; }
-        .crop-box .tag { margin-top: 6px; }
-        .game-box, .cam-box { position: absolute; border-radius: 9px; cursor: move; display: flex; align-items: flex-start; justify-content: center; touch-action: none; }
-        .game-box { border: 2px solid #53fc18; box-shadow: 0 0 0 2px rgba(0,0,0,.5); z-index: 2; }
-        .cam-box { border: 2px solid #f5a623; box-shadow: 0 0 0 2px rgba(0,0,0,.55); z-index: 3; }
-        .tag { margin-top: -10px; padding: 1px 6px; border-radius: 999px; font-size: 9.2px; font-weight: 700;
-            background: rgba(11,14,15,.92); color: #53fc18; border: 1px solid rgba(83,252,24,.5); pointer-events: none; white-space: nowrap; }
-        .cam-box .tag { color: #f5a623; border-color: rgba(245,166,35,.55); }
-        .rh { position: absolute; width: 12px; height: 12px; border-radius: 50%; background: #fff; box-shadow: 0 1px 5px rgba(0,0,0,.78); touch-action: none; }
-        .cam-box .rh { border: 2px solid #f5a623; }
-        .game-box .rh { border: 2px solid #53fc18; }
-        .rh.nw { top: -6px; left: -6px; cursor: nwse-resize; }
-        .rh.ne { top: -6px; right: -6px; cursor: nesw-resize; }
-        .rh.sw { bottom: -6px; left: -6px; cursor: nesw-resize; }
-        .rh.se { bottom: -6px; right: -6px; cursor: nwse-resize; }
-        .slider-row { display: flex; align-items: center; gap: 8px; margin-top: 7px; font-size: 11px; color: rgba(255,255,255,.72); }
-        .slider-row input[type="range"] { flex: 1; accent-color: #53fc18; }
-        .preview-wrap { display: flex; justify-content: center; align-items: center; min-height: 158px; padding: 5px;
-            border-radius: 13px; background: rgba(0,0,0,.28); border: 1px solid rgba(255,255,255,.08); }
-        .result-box { position: relative; border-radius: 11px; overflow: hidden; border: 1.5px solid rgba(255,255,255,.24);
-            box-shadow: 0 10px 26px rgba(0,0,0,.55); background: #000; }
-        .result-box.r916 { width: 90px; aspect-ratio: 9 / 16; }
-        .result-box.r169 { width: 100%; max-width: 244px; aspect-ratio: 16 / 9; }
+        .crop-box { position: absolute; top: 0; bottom: 0; border: 2px solid #53fc18; border-radius: 8px;
+            box-shadow: 0 0 0 9999px rgba(0,0,0,.56); cursor: ew-resize; display: flex; align-items: flex-start; justify-content: center; z-index: 4; }
+        .crop-box .tag { margin-top: 6px; color: #53fc18; border-color: rgba(83,252,24,.55); }
+        .sel-box { position: absolute; border-radius: 8px; cursor: move; display: flex; align-items: flex-start; justify-content: center;
+            touch-action: none; border: 2px solid var(--box-color, #53fc18);
+            box-shadow: 0 0 0 1.5px rgba(0,0,0,.58), inset 0 0 0 1px rgba(255,255,255,.14); }
+        .sel-box.game { z-index: 2; --box-color: #53fc18; }
+        .sel-box.cam0 { z-index: 5; --box-color: #f5a623; }
+        .sel-box.cam1 { z-index: 6; --box-color: #ff4fd8; }
+        .sel-box.cam2 { z-index: 7; --box-color: #ff6b4a; }
+        .sel-box.cam3 { z-index: 8; --box-color: #2dd4bf; }
+        .tag { margin-top: 3px; padding: 1px 6px; border-radius: 999px; font-size: 9px; font-weight: 750;
+            background: rgba(11,14,15,.9); color: var(--box-color, #53fc18); border: 1px solid var(--box-color, rgba(83,252,24,.5));
+            pointer-events: none; white-space: nowrap; }
+        .sel-box.game .tag { margin-top: 5px; }
+        .rh { position: absolute; width: 11px; height: 11px; border-radius: 50%; background: #fff;
+            border: 2px solid var(--box-color, #53fc18); box-shadow: 0 1px 5px rgba(0,0,0,.78); touch-action: none; }
+        .rh.nw { top: -5.5px; left: -5.5px; cursor: nwse-resize; }
+        .rh.ne { top: -5.5px; right: -5.5px; cursor: nesw-resize; }
+        .rh.sw { bottom: -5.5px; left: -5.5px; cursor: nesw-resize; }
+        .rh.se { bottom: -5.5px; right: -5.5px; cursor: nwse-resize; }
+        .eh { position: absolute; background: rgba(255,255,255,.9); border-radius: 999px;
+            box-shadow: 0 0 0 1px rgba(0,0,0,.6); touch-action: none; }
+        .eh.n { top: -3px; left: 50%; width: 18px; height: 5px; transform: translateX(-50%); cursor: ns-resize; }
+        .eh.s { bottom: -3px; left: 50%; width: 18px; height: 5px; transform: translateX(-50%); cursor: ns-resize; }
+        .eh.w { left: -3px; top: 50%; width: 5px; height: 18px; transform: translateY(-50%); cursor: ew-resize; }
+        .eh.e { right: -3px; top: 50%; width: 5px; height: 18px; transform: translateY(-50%); cursor: ew-resize; }
+        .cam-legend { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
+        .cam-pill { display: inline-flex; align-items: center; gap: 4px; padding: 1.5px 7px; border-radius: 999px;
+            font-size: 9.8px; font-weight: 650; background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.12); color: rgba(255,255,255,.88); }
+        .cam-pill i { display: block; width: 6.5px; height: 6.5px; border-radius: 50%; background: var(--c); }
+        .controls-grid { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
+        .ctrl-row { display: flex; align-items: center; justify-content: space-between; gap: 7px; flex-wrap: wrap; }
+        .ctrl-label { font-size: 10.2px; font-weight: 650; color: rgba(255,255,255,.64); white-space: nowrap; min-width: 108px; }
+        .ctrl-row .seg-bar { flex: 1; min-width: 165px; }
+        .slider-row { display: flex; align-items: center; gap: 8px; font-size: 10.6px; color: rgba(255,255,255,.78); min-height: 20px; }
+        .slider-row > span:first-child { min-width: 108px; }
+        .slider-row input[type="range"] { -webkit-appearance: none; appearance: none; flex: 1; height: 20px; background: transparent; cursor: pointer; margin: 0; }
+        .slider-row input[type="range"]:focus { outline: none; }
+        .slider-row input[type="range"]::-webkit-slider-runnable-track {
+            height: 6px; border-radius: 999px; border: 1px solid rgba(255,255,255,.14);
+            box-shadow: inset 0 1px 2px rgba(0,0,0,.45);
+            background: linear-gradient(90deg, #53fc18 0%, #53fc18 var(--pct, 50%), rgba(255,255,255,.16) var(--pct, 50%), rgba(255,255,255,.16) 100%);
+        }
+        .slider-row input[type="range"]::-webkit-slider-thumb {
+            -webkit-appearance: none; appearance: none; width: 16px; height: 16px; border-radius: 50%; margin-top: -6px;
+            background: #ffffff; border: 2px solid #53fc18;
+            box-shadow: 0 0 10px rgba(83,252,24,.48), 0 2px 6px rgba(0,0,0,.65);
+            transition: transform .14s ease, box-shadow .14s ease;
+        }
+        .slider-row input[type="range"]:hover::-webkit-slider-thumb,
+        .slider-row input[type="range"]:active::-webkit-slider-thumb {
+            transform: scale(1.14);
+            box-shadow: 0 0 14px rgba(83,252,24,.68), 0 2px 8px rgba(0,0,0,.72);
+        }
+        .slider-row input[type="range"]::-moz-range-track {
+            height: 6px; border-radius: 999px; border: 1px solid rgba(255,255,255,.14);
+            box-shadow: inset 0 1px 2px rgba(0,0,0,.45);
+            background: linear-gradient(90deg, #53fc18 0%, #53fc18 var(--pct, 50%), rgba(255,255,255,.16) var(--pct, 50%), rgba(255,255,255,.16) 100%);
+        }
+        .slider-row input[type="range"]::-moz-range-thumb {
+            width: 16px; height: 16px; border-radius: 50%; background: #ffffff; border: 2px solid #53fc18;
+            box-shadow: 0 0 10px rgba(83,252,24,.48), 0 2px 6px rgba(0,0,0,.65);
+        }
+        .slider-row .num { min-width: 44px; text-align: right; color: #fff; font-weight: 650; }
+        .preview-card { display: flex; flex-direction: column; justify-content: space-between; gap: 6px; }
+        .preview-wrap { flex: 1; display: flex; justify-content: center; align-items: center; min-height: 232px; padding: 6px;
+            border-radius: 12px; background: rgba(0,0,0,.3); border: 1px solid rgba(255,255,255,.08); position: relative; }
+        .result-box { position: relative; border-radius: 12px; overflow: hidden; border: 1.5px solid rgba(255,255,255,.26);
+            box-shadow: 0 12px 28px rgba(0,0,0,.6); background: #000; cursor: pointer; }
+        .result-box.r916 { width: 136px; aspect-ratio: 9 / 16; }
+        .result-box.r169 { width: 100%; max-width: 266px; aspect-ratio: 16 / 9; }
         .result-box canvas { width: 100%; height: 100%; display: block; }
+        .preview-play-overlay { position: absolute; inset: 0; display: grid; place-items: center;
+            background: rgba(0,0,0,.18); transition: opacity .2s ease, background .2s ease; z-index: 4; }
+        .result-box.playing .preview-play-overlay { opacity: 0; background: transparent; }
+        .result-box.playing:hover .preview-play-overlay { opacity: 1; background: rgba(0,0,0,.2); }
+        .glass-play { width: 44px; height: 44px; border-radius: 50%; display: grid; place-items: center;
+            background: rgba(20, 24, 22, .62); backdrop-filter: blur(18px) saturate(1.5); -webkit-backdrop-filter: blur(18px) saturate(1.5);
+            border: 1px solid rgba(255,255,255,.36); box-shadow: inset 0 1px 0 rgba(255,255,255,.34), 0 8px 24px rgba(0,0,0,.55);
+            color: #fff; transition: transform .16s ease, background .16s ease; }
+        .result-box:hover .glass-play { transform: scale(1.06); background: rgba(30, 36, 32, .74); }
         .safe-overlay { position: absolute; inset: 0; pointer-events: none; z-index: 3; }
         .safe-top { position: absolute; top: 0; left: 0; right: 0; height: 11%; display: grid; place-items: center;
             background: repeating-linear-gradient(135deg, rgba(255,92,94,.2) 0 4px, rgba(0,0,0,.2) 4px 8px);
-            border-bottom: 1px dashed rgba(255,92,94,.55); font-size: 7.5px; font-weight: 700; color: rgba(255,230,230,.88); }
+            border-bottom: 1px dashed rgba(255,92,94,.55); font-size: 7.5px; font-weight: 700; color: rgba(255,230,230,.9); }
         .safe-right { position: absolute; top: 44%; right: 0; width: 19%; height: 38%; display: flex; flex-direction: column;
             align-items: center; justify-content: space-evenly; padding: 2px 0; background: rgba(255,92,94,.16);
             border-left: 1px dashed rgba(255,92,94,.5); border-top: 1px dashed rgba(255,92,94,.35); border-bottom: 1px dashed rgba(255,92,94,.35); }
-        .safe-right i { display: block; width: 7px; height: 7px; border-radius: 50%; border: 1px solid rgba(255,255,255,.5); background: rgba(255,255,255,.22); }
-        .safe-bottom { position: absolute; bottom: 0; left: 0; right: 0; height: 18%; display: flex; align-items: center; padding-left: 5px;
+        .safe-right i { display: block; width: 8px; height: 8px; border-radius: 50%; border: 1px solid rgba(255,255,255,.5); background: rgba(255,255,255,.22); }
+        .safe-bottom { position: absolute; bottom: 0; left: 0; right: 0; height: 18%; display: flex; align-items: center; padding-left: 6px;
             background: repeating-linear-gradient(135deg, rgba(255,92,94,.2) 0 4px, rgba(0,0,0,.2) 4px 8px);
-            border-top: 1px dashed rgba(255,92,94,.55); font-size: 7.2px; font-weight: 700; color: rgba(255,230,230,.88); }
-        .preview-controls { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
-        .pill-btn { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; font-size: 10.6px; font-weight: 650;
-            background: rgba(255,255,255,.07); border: 1px solid rgba(255,255,255,.15); color: rgba(255,255,255,.86); white-space: nowrap; }
-        .pill-btn:hover { background: rgba(255,255,255,.14); }
-        .pill-btn[aria-pressed="true"].safe { background: rgba(255,92,94,.18); border-color: rgba(255,92,94,.5); color: #ffe3e4; }
-        .pill-btn.active { background: rgba(83,252,24,.18); border-color: rgba(83,252,24,.5); color: #eaffdf; }
-        .method-note { margin-top: 6px; padding: 6px 9px; border-radius: 11px; font-size: 10.8px; line-height: 1.3;
+            border-top: 1px dashed rgba(255,92,94,.55); font-size: 7.2px; font-weight: 700; color: rgba(255,230,230,.9); }
+        .preview-controls { display: flex; align-items: center; justify-content: center; gap: 6px; }
+        .pill-btn { display: inline-flex; align-items: center; gap: 5px; padding: 3.5px 10px; border-radius: 999px; font-size: 10.6px; font-weight: 650;
+            background: rgba(255,255,255,.07); border: 1px solid rgba(255,255,255,.15); color: rgba(255,255,255,.88); white-space: nowrap; }
+        .pill-btn:hover { background: rgba(255,255,255,.15); }
+        .pill-btn[aria-pressed="true"].safe { background: rgba(255,92,94,.18); border-color: rgba(255,92,94,.52); color: #ffe3e4; }
+        .method-note { padding: 5.5px 9px; border-radius: 11px; font-size: 10.4px; line-height: 1.3;
             background: rgba(255,255,255,.05); border: 1px solid rgba(255,255,255,.1); color: rgba(255,255,255,.72); }
         .method-note strong { color: #fff; }
-        .timeline-card { display: flex; flex-direction: column; gap: 7px; }
+        .timeline-card { display: flex; flex-direction: column; gap: 6px; }
         .tl-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; }
-        .time-readouts { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 11.5px; font-weight: 650; }
-        .time-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2.5px 8px; border-radius: 999px;
+        .transport-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+        .btn-play-main { display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 11px; border-radius: 999px;
+            background: rgba(83,252,24,.18); border: 1px solid rgba(83,252,24,.5); color: #ecffe5; font-size: 11px; font-weight: 700; }
+        .btn-play-main:hover { background: rgba(83,252,24,.28); }
+        .btn-play-main.playing { background: #53fc18; color: #081504; border-color: #53fc18; }
+        .btn-play-main:disabled { opacity: .55; cursor: not-allowed; }
+        .btn-mute-icon { width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; flex: none;
+            background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.16); color: rgba(255,255,255,.9);
+            transition: background .15s ease, color .15s ease, border-color .15s ease; }
+        .btn-mute-icon:hover { background: rgba(255,255,255,.16); color: #fff; }
+        .btn-mute-icon[aria-pressed="true"] { background: rgba(255,92,94,.18); border-color: rgba(255,92,94,.5); color: #ffd9da; }
+        .time-pos { padding: 3px 8px; border-radius: 999px; background: rgba(255,255,255,.08);
+            border: 1px solid rgba(255,255,255,.14); font-size: 10.8px; font-weight: 700; color: #fff; }
+        .kbd-hint { font-size: 9.8px; color: rgba(255,255,255,.48); }
+        .time-readouts { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; font-size: 10.8px; font-weight: 650; }
+        .time-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 999px;
             background: rgba(255,255,255,.07); border: 1px solid rgba(255,255,255,.14); }
-        .time-chip button { width: 17px; height: 17px; border-radius: 50%; display: grid; place-items: center; background: rgba(255,255,255,.12); font-size: 11px; line-height: 1; }
+        .time-chip button { width: 16px; height: 16px; border-radius: 50%; display: grid; place-items: center; background: rgba(255,255,255,.12); font-size: 11px; line-height: 1; }
         .time-chip button:hover { background: rgba(255,255,255,.22); }
-        .dur-badge { padding: 2.5px 8px; border-radius: 999px; background: rgba(83,252,24,.16); border: 1px solid rgba(83,252,24,.45); color: #53fc18; font-size: 11px; font-weight: 700; }
+        .dur-badge { padding: 2px 7px; border-radius: 999px; background: rgba(83,252,24,.16); border: 1px solid rgba(83,252,24,.45); color: #53fc18; font-size: 10.8px; font-weight: 700; }
         .presets { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
-        .preset { padding: 3px 8px; border-radius: 999px; font-size: 10.6px; font-weight: 650; background: rgba(255,255,255,.06);
+        .preset { padding: 2.5px 7px; border-radius: 999px; font-size: 10.2px; font-weight: 650; background: rgba(255,255,255,.06);
             border: 1px solid rgba(255,255,255,.13); color: rgba(255,255,255,.78); }
-        .preset.active { background: rgba(120,120,128,.42); border-color: rgba(255,255,255,.34); color: #fff; }
+        .preset.active { background: rgba(120,120,128,.44); border-color: rgba(255,255,255,.36); color: #fff; }
         .tl-track { position: relative; height: 32px; border-radius: 10px;
-            background: repeating-linear-gradient(90deg, rgba(255,255,255,.045) 0 16px, rgba(255,255,255,.02) 16px 32px);
-            border: 1px solid rgba(255,255,255,.12); overflow: hidden; touch-action: none; user-select: none; }
-        .tl-sel { position: absolute; top: 0; bottom: 0; background: rgba(83,252,24,.18); border-top: 2px solid #53fc18; border-bottom: 2px solid #53fc18; }
-        .tl-playhead { position: absolute; top: 0; bottom: 0; width: 2px; background: #fff; box-shadow: 0 0 6px #fff; pointer-events: none; }
+            background: repeating-linear-gradient(90deg, rgba(255,255,255,.05) 0 18px, rgba(255,255,255,.02) 18px 36px);
+            border: 1px solid rgba(255,255,255,.14); overflow: hidden; touch-action: none; user-select: none; cursor: pointer; }
+        .tl-sel { position: absolute; top: 0; bottom: 0; background: rgba(83,252,24,.18);
+            border-top: 2px solid #53fc18; border-bottom: 2px solid #53fc18; cursor: grab; }
+        .tl-sel:active { cursor: grabbing; }
+        .tl-playhead { position: absolute; top: 0; bottom: 0; width: 2.5px; background: #fff;
+            box-shadow: 0 0 8px rgba(255,255,255,.95); pointer-events: none; z-index: 3; }
+        .tl-playhead::before { content: ""; position: absolute; top: 0; left: -4px; width: 10px; height: 5px;
+            border-radius: 0 0 4px 4px; background: #fff; }
         .tl-handle { position: absolute; top: 0; bottom: 0; width: 13px; background: #53fc18; cursor: ew-resize; display: grid; place-items: center;
             color: #0b1806; font-weight: 900; font-size: 10px; }
         .tl-handle.start { left: -2px; border-radius: 7px 0 0 7px; }
         .tl-handle.end { right: -2px; border-radius: 0 7px 7px 0; }
-        .tl-scale { display: flex; justify-content: space-between; align-items: center; font-size: 10px; color: rgba(255,255,255,.54); padding: 0 2px; }
-        .export-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 10px; }
-        .export-opts { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 11px; }
+        .tl-scale { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 4px;
+            font-size: 9.8px; color: rgba(255,255,255,.54); padding: 0 2px; }
+        .tl-ticks { display: flex; align-items: center; gap: 8px; }
+        .export-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 7px 10px; }
+        .export-opts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
         .qual-group { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
-        .qual-label { font-size: 11px; color: rgba(255,255,255,.56); margin-right: 2px; }
-        .qual-btn { padding: 5px 10px; border-radius: 999px; font-size: 11px; font-weight: 650;
+        .qual-label { font-size: 10.8px; color: rgba(255,255,255,.56); margin-right: 2px; }
+        .qual-btn { padding: 4px 9px; border-radius: 999px; font-size: 10.8px; font-weight: 650;
             background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.13); color: rgba(255,255,255,.78); }
         .qual-btn.active { background: rgba(120,120,128,.44); border-color: rgba(255,255,255,.36); color: #fff; }
-        .btn-dl { display: inline-flex; align-items: center; gap: 7px; height: 38px; padding: 0 18px; border-radius: 999px;
-            background: #53fc18; color: #081504; font-size: 12.6px; font-weight: 800; box-shadow: 0 8px 22px rgba(83,252,24,.32); }
+        .btn-dl { display: inline-flex; align-items: center; gap: 7px; height: 36px; padding: 0 16px; border-radius: 999px;
+            background: #53fc18; color: #081504; font-size: 12.2px; font-weight: 800; box-shadow: 0 8px 22px rgba(83,252,24,.32); }
         .btn-dl:hover { filter: brightness(1.06); }
         .btn-dl:disabled { opacity: .52; cursor: not-allowed; }
-        .btn-cancel { height: 34px; padding: 0 12px; border-radius: 999px; background: rgba(255,92,94,.18);
-            border: 1px solid rgba(255,92,94,.46); color: #ffdad9; font-size: 11.5px; font-weight: 700; }
-        .progress { margin-top: 7px; padding: 8px 11px; border-radius: 13px; background: rgba(83,252,24,.09);
+        .btn-cancel { height: 32px; padding: 0 12px; border-radius: 999px; background: rgba(255,92,94,.18);
+            border: 1px solid rgba(255,92,94,.46); color: #ffdad9; font-size: 11.2px; font-weight: 700; }
+        .progress { margin-top: 6px; padding: 7px 10px; border-radius: 12px; background: rgba(83,252,24,.09);
             border: 1px solid rgba(83,252,24,.36); display: flex; flex-direction: column; gap: 5px; }
-        .progress-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 11.2px; font-weight: 650; color: #eaffdf; }
+        .progress-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 11px; font-weight: 650; color: #eaffdf; }
         .progress-track { height: 5px; border-radius: 999px; background: rgba(255,255,255,.12); overflow: hidden; }
         .progress-fill { height: 100%; border-radius: 999px; background: #53fc18; transition: width .16s linear; }
-        .notice { padding: 7px 10px; border-radius: 12px; font-size: 11.2px; background: rgba(245,166,35,.14);
+        .notice { padding: 6px 10px; border-radius: 12px; font-size: 11px; background: rgba(245,166,35,.14);
             border: 1px solid rgba(245,166,35,.4); color: #ffebc7; }
         .mobile-tabs { display: none; margin-top: 2px; }
         @media (max-width: 680px) {
             .backdrop { align-items: flex-end; padding: 0; }
-            .sheet { width: 100%; max-height: 92vh; overflow: hidden; border-radius: 28px 28px 0 0; padding: 10px 12px 12px; }
+            .sheet { width: 100%; max-height: 92vh; overflow: hidden; border-radius: 28px 28px 0 0; padding: 10px 11px 12px; }
             .grab { display: block; }
             .scroll { flex: 1; min-height: 0; overflow-y: auto; padding-bottom: 4px; }
             .grid { grid-template-columns: 1fr; gap: 8px; }
+            .ctrl-row { flex-direction: column; align-items: stretch; gap: 3px; }
+            .ctrl-label { min-width: 0; font-size: 10px; }
+            .ctrl-row .seg-bar { min-width: 0; width: 100%; }
+            .slider-row > span:first-child { min-width: 88px; font-size: 10.2px; }
+            .result-box.r916 { width: 152px; }
             .mobile-tabs { display: block; }
+            .kbd-hint { display: none; }
             .m-sec[data-m-hidden="true"] { display: none; }
-            .seg-item { font-size: 11px; padding: 3px 4px; }
-            .seg-item small { font-size: 9px; }
+            .seg-item { font-size: 10.6px; padding: 2px 4px; }
+            .seg-item small { font-size: 8.6px; }
         }
     `;
 
@@ -2307,12 +2785,15 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
     let currentLang = 'pl';
     let currentSlug = '';
     let mainVideo = null;
-    let sourceInfo = null; // { type, uuid, renditions, selectedRendition, media }
+    let sourceInfo = null;
     let segmentCache = new Map();
     let exportAbort = null;
     let previewVideo = null;
     let previewUrl = null;
     let previewActive = false;
+    let previewReady = false;
+    let previewRangeKey = '';
+    let previewLoading = false;
     let previewMuted = false;
     let previewRaf = 0;
     let wasMainPlaying = false;
@@ -2321,11 +2802,15 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
 
     const state = {
         ...DEFAULT_LAYOUT,
+        camOrder: [...DEFAULT_LAYOUT.camOrder],
+        camRects: cloneRects(DEFAULT_LAYOUT.camRects),
         camRect: { ...DEFAULT_LAYOUT.camRect },
         gameRect: { ...DEFAULT_LAYOUT.gameRect },
+        savedCoverGameRect: { ...DEFAULT_LAYOUT.gameRect },
         windowStart: 0,
         selStart: 0,
         selEnd: 30,
+        playPos: 0,
         totalDuration: 120,
         mTab: 'kadr',
         exporting: false
@@ -2333,6 +2818,16 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
 
     const t = () => TEXT[currentLang] || TEXT.en;
     const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
+    const snapEdge = (val, target) => Math.abs(val - target) < 0.02 ? target : val;
+    const isFullRect = r => r.x <= 0.01 && r.y <= 0.01 && r.w >= 0.99 && r.h >= 0.99;
+
+    function setSliderPct(el) {
+        const min = Number(el.min || 0);
+        const max = Number(el.max || 100);
+        const val = Number(el.value || 0);
+        const pct = max > min ? ((val - min) / (max - min)) * 100 : 0;
+        el.style.setProperty('--pct', `${clamp(pct, 0, 100).toFixed(1)}%`);
+    }
 
     function fmtClock(sec) {
         const s = Math.max(0, Math.floor(sec));
@@ -2347,9 +2842,14 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
         if (sourceInfo && sourceInfo.type === 'live') {
             const behind = Math.max(0, state.totalDuration - sec);
             if (behind < 1) return 'LIVE';
-            return `−${fmtClock(behind)}`;
+            return `-${fmtClock(behind)}`;
         }
         return fmtClock(sec);
+    }
+
+    function currentRangeKey() {
+        const url = sourceInfo?.selectedRendition?.url || '';
+        return `${url}|${Math.round(state.selStart * 2)}|${Math.round(state.selEnd * 2)}`;
     }
 
     function loadAllLayouts() {
@@ -2365,11 +2865,19 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
         const normalized = KickClipEncoder.normalizeLayout(entry);
         return {
             aspect: entry?.aspect === '9:16' ? '9:16' : '16:9',
-            cropMode: normalized.cropMode,
+            camCount: normalized.camCount,
+            zeroMode: normalized.zeroMode,
             cropPos: normalized.cropPos,
+            camLayout: normalized.camLayout,
+            contentFit: normalized.contentFit,
+            dockMode: normalized.dockMode,
+            bgFill: normalized.bgFill,
             splitRatio: normalized.splitRatio,
-            camRect: normalized.camRect,
-            gameRect: normalized.gameRect,
+            splitLR: normalized.splitLR,
+            camOrder: normalized.camOrder,
+            camRects: cloneRects(normalized.camRects),
+            camRect: { ...normalized.camRects[0] },
+            gameRect: { ...normalized.gameRect },
             safeZones: typeof entry?.safeZones === 'boolean' ? entry.safeZones : true,
             fps: entry?.fps === 30 ? 30 : 60
         };
@@ -2380,13 +2888,22 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
         const key = slug.toLowerCase();
         const all = loadAllLayouts();
         delete all[key];
+        state.camRect = { ...state.camRects[0] };
         all[key] = {
             aspect: state.aspect,
-            cropMode: state.cropMode,
+            camCount: state.camCount,
+            zeroMode: state.zeroMode,
             cropPos: state.cropPos,
+            camLayout: state.camLayout,
+            contentFit: state.contentFit,
+            dockMode: state.dockMode,
+            bgFill: state.bgFill,
             splitRatio: state.splitRatio,
-            camRect: state.camRect,
-            gameRect: state.gameRect,
+            splitLR: state.splitLR,
+            camOrder: [...state.camOrder],
+            camRects: cloneRects(state.camRects),
+            camRect: { ...state.camRects[0] },
+            gameRect: { ...state.gameRect },
             safeZones: state.safeZones,
             fps: state.fps
         };
@@ -2503,7 +3020,6 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
                 return;
             } catch { /* taint / brak klatki */ }
         }
-        // Estetyczna plansza zastepcza, gdy brak zdekodowanej klatki z <video>.
         const grad = ctx.createLinearGradient(0, 0, 960, 540);
         grad.addColorStop(0, '#122019');
         grad.addColorStop(1, '#090c0b');
@@ -2522,7 +3038,7 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
     }
 
     function currentPreviewSource() {
-        if (previewActive && previewVideo && previewVideo.readyState >= 2) return previewVideo;
+        if (previewReady && previewVideo && previewVideo.readyState >= 2) return previewVideo;
         return snapshotCanvas;
     }
 
@@ -2559,6 +3075,97 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
         }
     }
 
+    function syncPlayControls() {
+        if (!refs) return;
+        const txt = t();
+        refs.resultBox.classList.toggle('playing', previewActive);
+        refs.overlayIcon.innerHTML = previewActive ? PAUSE_SVG : PLAY_SVG;
+        refs.playMainIcon.innerHTML = previewActive ? PAUSE_SM : PLAY_SM;
+        refs.previewBtn.disabled = previewLoading || !sourceInfo?.media;
+        refs.playMainLabel.textContent = previewLoading
+            ? txt.previewLoading
+            : previewActive ? txt.previewPause : txt.previewPlay;
+        refs.previewBtn.classList.toggle('playing', previewActive);
+        refs.muteBtn.innerHTML = previewMuted ? VOL_OFF_SVG : VOL_ON_SVG;
+        const muteLabel = previewMuted ? txt.previewUnmute : txt.previewMute;
+        refs.muteBtn.title = muteLabel;
+        refs.muteBtn.setAttribute('aria-label', muteLabel);
+        refs.muteBtn.setAttribute('aria-pressed', String(previewMuted));
+
+        const dur = Math.max(MIN_CLIP_SEC, state.selEnd - state.selStart);
+        const rel = clamp(state.playPos - state.selStart, 0, dur);
+        refs.playPosLabel.textContent = `${fmtClock(rel)} / ${fmtClock(dur)}`;
+        refs.playhead.style.left = `${clamp(((state.playPos - state.windowStart) / WINDOW_SPAN_SEC) * 100, 0, 100)}%`;
+    }
+
+    function startPlayLoop() {
+        cancelAnimationFrame(previewRaf);
+        const loop = () => {
+            if (!previewActive || !isOpen || disposed || !previewVideo) return;
+            const dur = Math.max(MIN_CLIP_SEC, state.selEnd - state.selStart);
+            const vDur = Number.isFinite(previewVideo.duration) && previewVideo.duration > 0.2 ? previewVideo.duration : dur;
+            const frac = clamp(previewVideo.currentTime / vDur, 0, 1);
+            state.playPos = state.selStart + frac * dur;
+            renderCanvases();
+            syncPlayControls();
+            previewRaf = requestAnimationFrame(loop);
+        };
+        loop();
+    }
+
+    function pausePreview() {
+        previewActive = false;
+        cancelAnimationFrame(previewRaf);
+        previewRaf = 0;
+        if (previewVideo && !previewVideo.paused) {
+            try { previewVideo.pause(); } catch { /* ok */ }
+        }
+        if (wasMainPlaying && mainVideo && mainVideo.paused) {
+            mainVideo.play().catch(() => {});
+        }
+        wasMainPlaying = false;
+        syncPlayControls();
+        renderCanvases();
+    }
+
+    function clearPreviewMedia() {
+        pausePreview();
+        previewReady = false;
+        previewRangeKey = '';
+        if (previewVideo) {
+            try { previewVideo.pause(); } catch { /* ok */ }
+            previewVideo.removeAttribute('src');
+            previewVideo.load();
+        }
+        if (previewUrl) {
+            URL.revokeObjectURL(previewUrl);
+            previewUrl = null;
+        }
+    }
+
+    function seekPlayPos(targetSec) {
+        state.playPos = clamp(targetSec, state.selStart, state.selEnd);
+        if (previewReady && previewRangeKey === currentRangeKey() && previewVideo) {
+            const dur = Math.max(MIN_CLIP_SEC, state.selEnd - state.selStart);
+            const rel = clamp(state.playPos - state.selStart, 0, dur);
+            const maxT = Number.isFinite(previewVideo.duration) && previewVideo.duration > 0.2
+                ? Math.max(0.05, previewVideo.duration - 0.05)
+                : dur;
+            try {
+                previewVideo.currentTime = clamp((rel / dur) * maxT, 0, maxT);
+            } catch { /* ignoruj */ }
+        }
+        syncPlayControls();
+        renderCanvases();
+    }
+
+    function invalidatePreviewIfRangeChanged() {
+        state.playPos = clamp(state.playPos, state.selStart, state.selEnd);
+        if (previewReady && previewRangeKey !== currentRangeKey()) {
+            clearPreviewMedia();
+        }
+    }
+
     function initSegBar(bar, getValue, onSelect) {
         const items = [...bar.querySelectorAll('.seg-item')];
         const lens = bar.querySelector('.seg-lens');
@@ -2567,13 +3174,13 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
 
         function metrics() {
             const gap = 3;
-            const pad = 4;
+            const pad = 3;
             const w = (bar.clientWidth - pad * 2 - gap * (items.length - 1)) / items.length;
             return { w, step: w + gap, pad };
         }
 
         function sync() {
-            const idx = Math.max(0, items.findIndex(el => el.dataset.val === getValue()));
+            const idx = Math.max(0, items.findIndex(el => el.dataset.val === String(getValue())));
             items.forEach((el, i) => {
                 el.setAttribute('aria-selected', String(i === idx));
                 el.classList.remove('pod');
@@ -2596,7 +3203,7 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
             lens.classList.add('dragging');
             const raw = e.clientX - rect.left - pad - w / 2;
             const maxX = (items.length - 1) * step;
-            lens.style.transform = `translateX(${clamp(raw, -4, maxX + 4)}px) scale(1.06, 1.14)`;
+            lens.style.transform = `translateX(${clamp(raw, -3, maxX + 3)}px) scale(1.05, 1.13)`;
             const hover = clamp(Math.floor((e.clientX - rect.left - pad) / step), 0, items.length - 1);
             items.forEach((el, i) => el.classList.toggle('pod', i === hover));
         });
@@ -2609,38 +3216,16 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
             const { step, pad } = metrics();
             const idx = clamp(Math.floor((e.clientX - rect.left - pad) / step), 0, items.length - 1);
             const val = items[idx]?.dataset.val;
-            if (val) onSelect(val);
+            if (val !== undefined) onSelect(val);
             sync();
         };
         bar.addEventListener('pointerup', finish);
         bar.addEventListener('pointercancel', finish);
+        if (typeof ResizeObserver === 'function') {
+            new ResizeObserver(() => sync()).observe(bar);
+        }
         bar._syncSeg = sync;
         return sync;
-    }
-
-    function stopPreview() {
-        previewActive = false;
-        cancelAnimationFrame(previewRaf);
-        previewRaf = 0;
-        if (previewVideo) {
-            try { previewVideo.pause(); } catch { /* ok */ }
-            previewVideo.removeAttribute('src');
-            previewVideo.load();
-        }
-        if (previewUrl) {
-            URL.revokeObjectURL(previewUrl);
-            previewUrl = null;
-        }
-        if (wasMainPlaying && mainVideo && mainVideo.paused) {
-            mainVideo.play().catch(() => {});
-        }
-        wasMainPlaying = false;
-        if (refs) {
-            refs.playhead.hidden = true;
-            refs.previewBtn.textContent = t().previewPlay;
-            refs.previewBtn.classList.remove('active');
-        }
-        renderCanvases();
     }
 
     async function downloadSegmentsWithCache(segments, signal, onProgress) {
@@ -2671,16 +3256,41 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
     }
 
     async function togglePreview() {
+        if (previewLoading) return;
         if (previewActive) {
-            stopPreview();
+            pausePreview();
             return;
         }
         if (!sourceInfo?.media?.segments?.length) {
             showNotice(t().sourceNoDvr);
             return;
         }
-        refs.previewBtn.disabled = true;
-        refs.previewBtn.textContent = t().previewLoading;
+        const rangeKey = currentRangeKey();
+        if (previewReady && previewRangeKey === rangeKey && previewVideo) {
+            try {
+                previewVideo.muted = previewMuted;
+                if (mainVideo && !mainVideo.paused) {
+                    wasMainPlaying = true;
+                    mainVideo.pause();
+                }
+                const dur = Math.max(MIN_CLIP_SEC, state.selEnd - state.selStart);
+                const rel = clamp(state.playPos - state.selStart, 0, dur);
+                const maxT = Number.isFinite(previewVideo.duration) && previewVideo.duration > 0.2
+                    ? previewVideo.duration : dur;
+                if (rel < dur - 0.1) previewVideo.currentTime = clamp((rel / dur) * maxT, 0, maxT);
+                else previewVideo.currentTime = 0;
+                await previewVideo.play();
+                previewActive = true;
+                syncPlayControls();
+                startPlayLoop();
+                return;
+            } catch {
+                clearPreviewMedia();
+            }
+        }
+
+        previewLoading = true;
+        syncPlayControls();
         try {
             const segments = KickClipMedia.selectSegmentsForRange(sourceInfo.media.segments, state.selStart, state.selEnd, 6);
             if (!segments.length) throw new Error('NO_SEGMENTS');
@@ -2692,42 +3302,38 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
             const trimmed = KickClipMedia.trimTracks(merged, relStart, relEnd, 'remux');
             const parts = KickClipMedia.muxMp4Parts({ video: trimmed.video, audio: trimmed.audio });
 
+            if (previewUrl) URL.revokeObjectURL(previewUrl);
             previewUrl = URL.createObjectURL(new Blob(parts, { type: 'video/mp4' }));
             if (!previewVideo) {
                 previewVideo = document.createElement('video');
                 previewVideo.playsInline = true;
                 previewVideo.loop = true;
                 previewVideo.style.display = 'none';
+                previewVideo.addEventListener('seeked', () => { if (isOpen && !disposed) renderCanvases(); });
                 shadow.appendChild(previewVideo);
             }
             previewVideo.src = previewUrl;
             previewVideo.muted = previewMuted;
+            previewReady = true;
+            previewRangeKey = rangeKey;
             if (mainVideo && !mainVideo.paused) {
                 wasMainPlaying = true;
                 mainVideo.pause();
             }
             await previewVideo.play();
+            const dur = Math.max(MIN_CLIP_SEC, state.selEnd - state.selStart);
+            const rel = clamp(state.playPos - state.selStart, 0, dur);
+            if (rel > 0.2 && Number.isFinite(previewVideo.duration) && previewVideo.duration > 0.2) {
+                previewVideo.currentTime = clamp((rel / dur) * previewVideo.duration, 0, previewVideo.duration - 0.05);
+            }
             previewActive = true;
-            refs.previewBtn.textContent = t().previewPause;
-            refs.previewBtn.classList.add('active');
-            refs.playhead.hidden = false;
-
-            const loop = () => {
-                if (!previewActive || !isOpen || disposed) return;
-                renderCanvases();
-                const dur = Math.max(0.5, previewVideo.duration || (state.selEnd - state.selStart));
-                const frac = clamp(previewVideo.currentTime / dur, 0, 1);
-                const winStart = state.windowStart;
-                const posSec = state.selStart + frac * (state.selEnd - state.selStart);
-                refs.playhead.style.left = `${clamp(((posSec - winStart) / WINDOW_SPAN_SEC) * 100, 0, 100)}%`;
-                previewRaf = requestAnimationFrame(loop);
-            };
-            loop();
+            startPlayLoop();
         } catch (error) {
             onToast(t().exportError(error.message || 'preview'));
-            stopPreview();
+            clearPreviewMedia();
         } finally {
-            if (refs) refs.previewBtn.disabled = false;
+            previewLoading = false;
+            syncPlayControls();
         }
     }
 
@@ -2746,27 +3352,26 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
         if (!refs) return;
         const txt = t();
         const is916 = state.aspect === '9:16';
-        refs.cropModeWrap.hidden = !is916;
-        refs.safeRow.hidden = !is916;
+
+        refs.camCountWrap.hidden = !is916;
+        refs.controls916.hidden = !is916;
         refs.fpsGroup.hidden = !is916;
         refs.safeOverlay.hidden = !(is916 && state.safeZones);
+        refs.safeToggle.hidden = !is916;
         refs.safeToggle.setAttribute('aria-pressed', String(state.safeZones));
-        refs.resultBox.className = `result-box ${is916 ? 'r916' : 'r169'}`;
+        refs.resultBox.className = `result-box ${is916 ? 'r916' : 'r169'}${previewActive ? ' playing' : ''}`;
 
-        refs.cropBox.hidden = !(is916 && state.cropMode === 'crop');
-        refs.gameBox.hidden = !(is916 && state.cropMode === 'split');
-        refs.camBox.hidden = !(is916 && state.cropMode === 'split');
-        refs.cropSliderRow.hidden = !(is916 && state.cropMode === 'crop');
-        refs.splitRatioRow.hidden = !(is916 && state.cropMode === 'split');
+        const showCrop = is916 && state.camCount === 0 && state.zeroMode === 'crop';
+        const showGame = is916 && state.camCount > 0;
+        refs.cropBox.hidden = !showCrop;
+        refs.gameBox.hidden = !showGame;
+        refs.btnSwap.hidden = !(is916 && state.camCount >= 2);
+        refs.btnExpandFull.hidden = !(is916 && state.camCount > 0 && state.contentFit === 'contain' && !isFullRect(state.gameRect));
+        refs.resetLayout.hidden = !is916;
 
-        const cropW = 31.64; // (9/16) / (16/9) * 100
+        const cropW = 31.64;
         refs.cropBox.style.width = `${cropW}%`;
         refs.cropBox.style.left = `${(100 - cropW) * (state.cropPos / 100)}%`;
-        refs.cropPosSlider.value = String(Math.round(state.cropPos));
-        refs.cropPosVal.textContent = `${Math.round(state.cropPos)}%`;
-
-        refs.splitRatioSlider.value = String(Math.round(state.splitRatio));
-        refs.splitRatioVal.textContent = `${Math.round(state.splitRatio)}%`;
 
         const placeRect = (el, r) => {
             el.style.left = `${r.x * 100}%`;
@@ -2774,8 +3379,48 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
             el.style.width = `${r.w * 100}%`;
             el.style.height = `${r.h * 100}%`;
         };
-        placeRect(refs.camBox, state.camRect);
         placeRect(refs.gameBox, state.gameRect);
+
+        refs.camLegend.innerHTML = '';
+        for (let slot = 0; slot < 4; slot++) {
+            const box = refs.camBoxes[slot];
+            const visible = is916 && slot < state.camCount;
+            box.hidden = !visible;
+            if (visible) {
+                const camIdx = state.camOrder[slot];
+                placeRect(box, state.camRects[camIdx]);
+                const label = txt.tagCam(slot + 1);
+                box.querySelector('.tag').textContent = label;
+                const pill = document.createElement('span');
+                pill.className = 'cam-pill';
+                pill.innerHTML = `<i style="--c:${CAM_COLORS[slot]}"></i>${label}`;
+                refs.camLegend.appendChild(pill);
+            }
+        }
+        refs.camLegend.hidden = !(is916 && state.camCount > 0);
+
+        refs.zeroModeRow.hidden = !(is916 && state.camCount === 0);
+        refs.camLayoutRow.hidden = !(is916 && state.camCount >= 2);
+        refs.contentFitRow.hidden = !(is916 && state.camCount > 0);
+        refs.dockModeRow.hidden = !(is916 && state.camCount > 0 && state.contentFit === 'contain' && (state.camLayout === 'top' || state.camCount === 1));
+        const needsBg = (state.camCount === 0 && state.zeroMode === 'contain')
+            || (state.camCount > 0 && state.contentFit === 'contain');
+        refs.bgFillRow.hidden = !(is916 && needsBg);
+        refs.cropPosRow.hidden = !showCrop;
+        refs.splitRatioRow.hidden = !(is916 && state.camCount > 0);
+        refs.splitLRRow.hidden = !(is916 && state.camCount === 2 && state.camLayout === 'top');
+
+        refs.cropPosSlider.value = String(Math.round(state.cropPos));
+        refs.cropPosVal.textContent = `${Math.round(state.cropPos)}%`;
+        setSliderPct(refs.cropPosSlider);
+        refs.splitRatioSlider.value = String(Math.round(state.splitRatio));
+        refs.splitRatioLabel.textContent = state.camLayout === 'top-bottom' && state.camCount >= 2
+            ? txt.splitRatioTBLabel : txt.splitRatioLabel;
+        refs.splitRatioVal.textContent = `${Math.round(state.splitRatio)}%`;
+        setSliderPct(refs.splitRatioSlider);
+        refs.splitLRSlider.value = String(Math.round(state.splitLR));
+        refs.splitLRVal.textContent = `${Math.round(state.splitLR)}/${100 - Math.round(state.splitLR)}`;
+        setSliderPct(refs.splitLRSlider);
 
         const q = sourceInfo?.selectedRendition;
         const srcW = q?.width || 1920;
@@ -2787,10 +3432,13 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
         } else {
             const outW = srcH >= 900 ? 1080 : srcH >= 600 ? 720 : 480;
             const outH = Math.round((outW * 16) / 9);
-            refs.sourceHint.textContent = state.cropMode === 'crop' ? txt.hintCrop : state.cropMode === 'blur' ? txt.hintBlur : txt.hintSplit;
+            const desc = state.camCount === 0
+                ? (state.zeroMode === 'crop' ? txt.hintCrop : txt.hintZeroContain(state.bgFill))
+                : txt.hintMulti(state.camCount, state.camLayout, state.contentFit);
+            refs.sourceHint.textContent = desc;
             refs.resultDims.textContent = `${outW}×${outH} · 9:16 · ${state.fps} fps`;
             refs.methodNote.innerHTML = KickClipEncoder.hasWebCodecs()
-                ? txt.method916Gpu(state.fps)
+                ? txt.method916Gpu(state.fps, desc)
                 : txt.method916Fallback;
         }
 
@@ -2820,8 +3468,14 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
             sec.dataset.mHidden = String(sec.dataset.mTab !== state.mTab);
         });
         refs.aspectBar._syncSeg?.();
-        refs.cropModeBar._syncSeg?.();
+        refs.camCountBar._syncSeg?.();
+        refs.zeroModeBar._syncSeg?.();
+        refs.camLayoutBar._syncSeg?.();
+        refs.contentFitBar._syncSeg?.();
+        refs.dockModeBar._syncSeg?.();
+        refs.bgFillBar._syncSeg?.();
         refs.mTabBar._syncSeg?.();
+        syncPlayControls();
         renderCanvases();
     }
 
@@ -2841,7 +3495,7 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
             btn.disabled = !sourceInfo || state.exporting;
             btn.addEventListener('click', async () => {
                 if (!sourceInfo || sourceInfo.selectedRendition?.url === r.url) return;
-                stopPreview();
+                clearPreviewMedia();
                 sourceInfo.selectedRendition = r;
                 segmentCache.clear();
                 renderQualityButtons();
@@ -2868,11 +3522,10 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
         if (state.exporting || !sourceInfo?.media?.segments?.length) return;
         const txt = t();
         const filename = buildFilename('mp4');
-        // Wywolaj okno zapisu synchronicznie w gescie uzytkownika, zanim rusza asynchroniczne fetch.
         const saveInfo = await KickClipMedia.openSaveHandle(filename, 'video/mp4');
         if (saveInfo.cancelled) return;
 
-        stopPreview();
+        pausePreview();
         exportAbort = new AbortController();
         state.exporting = true;
         refs.progressWrap.hidden = false;
@@ -2986,47 +3639,50 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
         }
     }
 
-    function bindDragBox(box, kind) {
-        const moveStart = (e, resizeCorner = null) => {
+    function bindDragBox(box, getRect, setRect) {
+        box.addEventListener('pointerdown', e => {
             if (e.button !== 0) return;
             e.preventDefault();
             e.stopPropagation();
+            const resize = e.target?.dataset?.resize || null;
             const stage = refs.sourceStage.getBoundingClientRect();
             const sx = e.clientX;
             const sy = e.clientY;
-            const startRect = { ...(kind === 'cam' ? state.camRect : state.gameRect) };
-            const target = resizeCorner ? e.target : box;
+            const orig = { ...getRect() };
+            const target = resize ? e.target : box;
             try { target.setPointerCapture(e.pointerId); } catch { /* ok */ }
 
             const onMove = ev => {
-                const dx = (ev.clientX - sx) / stage.width;
-                const dy = (ev.clientY - sy) / stage.height;
-                let { x, y, w, h } = startRect;
-                if (!resizeCorner) {
-                    x = clamp(x + dx, 0, 1 - w);
-                    y = clamp(y + dy, 0, 1 - h);
+                const dx = (ev.clientX - sx) / Math.max(1, stage.width);
+                const dy = (ev.clientY - sy) / Math.max(1, stage.height);
+                let { x, y, w, h } = orig;
+                if (!resize) {
+                    x = snapEdge(clamp(x + dx, 0, 1 - w), 0);
+                    if (Math.abs((x + w) - 1) < 0.02) x = 1 - w;
+                    y = snapEdge(clamp(y + dy, 0, 1 - h), 0);
+                    if (Math.abs((y + h) - 1) < 0.02) y = 1 - h;
                 } else {
                     const right = x + w;
                     const bottom = y + h;
-                    if (resizeCorner.includes('w')) {
-                        const nx = clamp(x + dx, 0, right - 0.12);
+                    if (resize.includes('w')) {
+                        const nx = snapEdge(clamp(x + dx, 0, right - 0.12), 0);
                         w = right - nx;
                         x = nx;
                     }
-                    if (resizeCorner.includes('e')) {
-                        w = clamp(w + dx, 0.12, 1 - x);
+                    if (resize.includes('e')) {
+                        w = snapEdge(clamp(x + w + dx, x + 0.12, 1), 1) - x;
                     }
-                    if (resizeCorner.includes('n')) {
-                        const ny = clamp(y + dy, 0, bottom - 0.12);
+                    if (resize.includes('n')) {
+                        const ny = snapEdge(clamp(y + dy, 0, bottom - 0.12), 0);
                         h = bottom - ny;
                         y = ny;
                     }
-                    if (resizeCorner.includes('s')) {
-                        h = clamp(h + dy, 0.12, 1 - y);
+                    if (resize.includes('s')) {
+                        h = snapEdge(clamp(y + h + dy, y + 0.12, 1), 1) - y;
                     }
                 }
-                if (kind === 'cam') state.camRect = { x, y, w, h };
-                else state.gameRect = { x, y, w, h };
+                setRect({ x, y, w, h });
+                state.camRect = { ...state.camRects[0] };
                 updateBoxesAndSliders();
             };
             const onUp = () => {
@@ -3038,11 +3694,14 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
             target.addEventListener('pointermove', onMove);
             target.addEventListener('pointerup', onUp);
             target.addEventListener('pointercancel', onUp);
-        };
-        box.addEventListener('pointerdown', e => {
-            const corner = e.target?.dataset?.resize;
-            moveStart(e, corner || null);
         });
+    }
+
+    function handlesMarkup() {
+        return '<span class="rh nw" data-resize="nw"></span><span class="rh ne" data-resize="ne"></span>'
+            + '<span class="rh sw" data-resize="sw"></span><span class="rh se" data-resize="se"></span>'
+            + '<span class="eh n" data-resize="n"></span><span class="eh s" data-resize="s"></span>'
+            + '<span class="eh w" data-resize="w"></span><span class="eh e" data-resize="e"></span>';
     }
 
     function ensureUI() {
@@ -3062,7 +3721,7 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
                 <div class="head">
                     <div class="title-wrap">
                         <div class="icon-box" aria-hidden="true">
-                            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
                                 <circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M20 4L8.12 15.88M14.47 14.48L20 20M8.12 8.12L12 12"/>
                             </svg>
                         </div>
@@ -3080,12 +3739,14 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
                         <button type="button" class="seg-item" data-val="16:9"><span data-ui="f169"></span><small data-ui="f169h"></small></button>
                         <button type="button" class="seg-item" data-val="9:16"><span data-ui="f916"></span><small data-ui="f916h"></small></button>
                     </div>
-                    <div class="m-sec" data-m-tab="kadr" data-ui="cropModeWrap" hidden>
-                        <div class="seg-bar" style="--seg-n:3" data-ui="cropModeBar">
+                    <div class="m-sec" data-m-tab="kadr" data-ui="camCountWrap" hidden>
+                        <div class="seg-bar" style="--seg-n:5" data-ui="camCountBar">
                             <div class="seg-lens"></div>
-                            <button type="button" class="seg-item" data-val="crop"><span data-ui="mCrop"></span><small data-ui="mCroph"></small></button>
-                            <button type="button" class="seg-item" data-val="blur"><span data-ui="mBlur"></span><small data-ui="mBlurh"></small></button>
-                            <button type="button" class="seg-item" data-val="split"><span data-ui="mSplit"></span><small data-ui="mSplith"></small></button>
+                            <button type="button" class="seg-item" data-val="0"><span data-ui="cam0"></span><small data-ui="cam0h"></small></button>
+                            <button type="button" class="seg-item" data-val="1"><span data-ui="cam1"></span><small data-ui="cam1h"></small></button>
+                            <button type="button" class="seg-item" data-val="2"><span data-ui="cam2"></span><small data-ui="cam2h"></small></button>
+                            <button type="button" class="seg-item" data-val="3"><span data-ui="cam3"></span><small data-ui="cam3h"></small></button>
+                            <button type="button" class="seg-item" data-val="4"><span data-ui="cam4"></span><small data-ui="cam4h"></small></button>
                         </div>
                     </div>
                     <div class="grid m-sec" data-m-tab="kadr">
@@ -3094,35 +3755,90 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
                                 <span data-ui="sourceCard"></span>
                                 <div class="card-actions">
                                     <span class="badge" data-ui="sourceHint"></span>
+                                    <button type="button" class="mini-link accent" data-ui="btnExpandFull" hidden></button>
+                                    <button type="button" class="mini-link" data-ui="btnSwap"></button>
                                     <button type="button" class="mini-link" data-ui="resetLayout"></button>
                                 </div>
                             </div>
                             <div class="source-stage" data-ui="sourceStage">
                                 <canvas data-ui="sourceCanvas" width="640" height="360"></canvas>
                                 <div class="crop-box" data-ui="cropBox" hidden><span class="tag" data-ui="tagCrop"></span></div>
-                                <div class="game-box" data-ui="gameBox" hidden>
-                                    <span class="tag" data-ui="tagGame"></span>
-                                    <span class="rh nw" data-resize="nw"></span><span class="rh ne" data-resize="ne"></span>
-                                    <span class="rh sw" data-resize="sw"></span><span class="rh se" data-resize="se"></span>
+                                <div class="sel-box game" data-ui="gameBox" hidden>
+                                    <span class="tag" data-ui="tagGame"></span>${handlesMarkup()}
                                 </div>
-                                <div class="cam-box" data-ui="camBox" hidden>
-                                    <span class="tag" data-ui="tagCam"></span>
-                                    <span class="rh nw" data-resize="nw"></span><span class="rh ne" data-resize="ne"></span>
-                                    <span class="rh sw" data-resize="sw"></span><span class="rh se" data-resize="se"></span>
+                                <div class="sel-box cam0" data-ui="camBox" hidden>
+                                    <span class="tag"></span>${handlesMarkup()}
+                                </div>
+                                <div class="sel-box cam1" data-ui="camBox1" hidden>
+                                    <span class="tag"></span>${handlesMarkup()}
+                                </div>
+                                <div class="sel-box cam2" data-ui="camBox2" hidden>
+                                    <span class="tag"></span>${handlesMarkup()}
+                                </div>
+                                <div class="sel-box cam3" data-ui="camBox3" hidden>
+                                    <span class="tag"></span>${handlesMarkup()}
                                 </div>
                             </div>
-                            <div class="slider-row" data-ui="cropSliderRow" hidden>
-                                <span data-ui="cropPosLabel"></span>
-                                <input type="range" min="0" max="100" value="50" data-ui="cropPosSlider">
-                                <span class="num" data-ui="cropPosVal">50%</span>
-                            </div>
-                            <div class="slider-row" data-ui="splitRatioRow" hidden>
-                                <span data-ui="splitRatioLabel"></span>
-                                <input type="range" min="28" max="50" value="38" data-ui="splitRatioSlider">
-                                <span class="num" data-ui="splitRatioVal">38%</span>
+                            <div class="cam-legend" data-ui="camLegend" hidden></div>
+                            <div class="controls-grid" data-ui="controls916" hidden>
+                                <div class="ctrl-row" data-ui="zeroModeRow" hidden>
+                                    <span class="ctrl-label" data-ui="zeroModeLabel"></span>
+                                    <div class="seg-bar compact" style="--seg-n:2" data-ui="zeroModeBar">
+                                        <div class="seg-lens"></div>
+                                        <button type="button" class="seg-item" data-val="contain"><span data-ui="zeroContain"></span><small data-ui="zeroContainH"></small></button>
+                                        <button type="button" class="seg-item" data-val="crop"><span data-ui="zeroCrop"></span><small data-ui="zeroCropH"></small></button>
+                                    </div>
+                                </div>
+                                <div class="ctrl-row" data-ui="camLayoutRow" hidden>
+                                    <span class="ctrl-label" data-ui="camLayoutLabel"></span>
+                                    <div class="seg-bar compact" style="--seg-n:2" data-ui="camLayoutBar">
+                                        <div class="seg-lens"></div>
+                                        <button type="button" class="seg-item" data-val="top"><span data-ui="layoutTop"></span></button>
+                                        <button type="button" class="seg-item" data-val="top-bottom"><span data-ui="layoutTopBottom"></span></button>
+                                    </div>
+                                </div>
+                                <div class="ctrl-row" data-ui="contentFitRow" hidden>
+                                    <span class="ctrl-label" data-ui="contentFitLabel"></span>
+                                    <div class="seg-bar compact" style="--seg-n:2" data-ui="contentFitBar">
+                                        <div class="seg-lens"></div>
+                                        <button type="button" class="seg-item" data-val="cover"><span data-ui="fitCover"></span><small data-ui="fitCoverH"></small></button>
+                                        <button type="button" class="seg-item" data-val="contain"><span data-ui="fitContain"></span><small data-ui="fitContainH"></small></button>
+                                    </div>
+                                </div>
+                                <div class="ctrl-row" data-ui="dockModeRow" hidden>
+                                    <span class="ctrl-label" data-ui="dockModeLabel"></span>
+                                    <div class="seg-bar compact" style="--seg-n:2" data-ui="dockModeBar">
+                                        <div class="seg-lens"></div>
+                                        <button type="button" class="seg-item" data-val="dock"><span data-ui="dockUnder"></span></button>
+                                        <button type="button" class="seg-item" data-val="center"><span data-ui="dockCenter"></span></button>
+                                    </div>
+                                </div>
+                                <div class="ctrl-row" data-ui="bgFillRow" hidden>
+                                    <span class="ctrl-label" data-ui="bgFillLabel"></span>
+                                    <div class="seg-bar compact" style="--seg-n:2" data-ui="bgFillBar">
+                                        <div class="seg-lens"></div>
+                                        <button type="button" class="seg-item" data-val="blur"><span data-ui="bgBlur"></span><small data-ui="bgBlurH"></small></button>
+                                        <button type="button" class="seg-item" data-val="black"><span data-ui="bgBlack"></span><small data-ui="bgBlackH"></small></button>
+                                    </div>
+                                </div>
+                                <div class="slider-row" data-ui="cropPosRow" hidden>
+                                    <span data-ui="cropPosLabel"></span>
+                                    <input type="range" min="0" max="100" value="50" data-ui="cropPosSlider">
+                                    <span class="num" data-ui="cropPosVal">50%</span>
+                                </div>
+                                <div class="slider-row" data-ui="splitRatioRow" hidden>
+                                    <span data-ui="splitRatioLabel"></span>
+                                    <input type="range" min="25" max="55" value="38" data-ui="splitRatioSlider">
+                                    <span class="num" data-ui="splitRatioVal">38%</span>
+                                </div>
+                                <div class="slider-row" data-ui="splitLRRow" hidden>
+                                    <span data-ui="splitLRLabel"></span>
+                                    <input type="range" min="35" max="65" value="50" data-ui="splitLRSlider">
+                                    <span class="num" data-ui="splitLRVal">50/50</span>
+                                </div>
                             </div>
                         </div>
-                        <div class="card">
+                        <div class="card preview-card">
                             <div class="card-head">
                                 <span data-ui="previewCard"></span>
                                 <span class="badge num" data-ui="resultDims">1920×1080 · 16:9</span>
@@ -3135,20 +3851,28 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
                                         <div class="safe-right" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
                                         <div class="safe-bottom" data-ui="safeBottom"></div>
                                     </div>
+                                    <div class="preview-play-overlay" aria-hidden="true">
+                                        <div class="glass-play" data-ui="overlayIcon"></div>
+                                    </div>
                                 </div>
                             </div>
                             <div class="preview-controls">
-                                <button type="button" class="pill-btn" data-ui="previewBtn"></button>
-                                <button type="button" class="pill-btn" data-ui="muteBtn" aria-pressed="false"></button>
-                                <span data-ui="safeRow" hidden>
-                                    <button type="button" class="pill-btn safe" data-ui="safeToggle" aria-pressed="true"></button>
-                                </span>
+                                <button type="button" class="pill-btn safe" data-ui="safeToggle" aria-pressed="true" hidden></button>
                             </div>
                             <div class="method-note" data-ui="methodNote"></div>
                         </div>
                     </div>
                     <div class="card timeline-card m-sec" data-m-tab="zakres">
                         <div class="tl-top">
+                            <div class="transport-bar">
+                                <button type="button" class="btn-play-main" data-ui="previewBtn">
+                                    <span data-ui="playMainIcon"></span>
+                                    <span data-ui="playMainLabel"></span>
+                                </button>
+                                <button type="button" class="btn-mute-icon" data-ui="muteBtn" aria-pressed="false"></button>
+                                <span class="time-pos num" data-ui="playPosLabel">0:00 / 0:30</span>
+                                <span class="kbd-hint" data-ui="kbdHint"></span>
+                            </div>
                             <div class="time-readouts">
                                 <span class="time-chip">
                                     <span data-ui="fromLabel"></span>
@@ -3164,6 +3888,15 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
                                 </span>
                                 <span class="dur-badge num" data-ui="durLabel">30 s</span>
                             </div>
+                        </div>
+                        <div class="tl-track" data-ui="tlTrack">
+                            <div class="tl-sel" data-ui="tlSel">
+                                <div class="tl-handle start" data-drag="start">‹</div>
+                                <div class="tl-handle end" data-drag="end">›</div>
+                            </div>
+                            <div class="tl-playhead" data-ui="playhead"></div>
+                        </div>
+                        <div class="tl-scale num">
                             <div class="presets">
                                 <button type="button" class="preset" data-preset="15">15 s</button>
                                 <button type="button" class="preset active" data-preset="30">30 s</button>
@@ -3171,18 +3904,11 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
                                 <button type="button" class="preset" data-preset="60">60 s</button>
                                 <button type="button" class="preset" data-preset="90">90 s</button>
                             </div>
-                        </div>
-                        <div class="tl-track" data-ui="tlTrack">
-                            <div class="tl-sel" data-ui="tlSel">
-                                <div class="tl-handle start" data-drag="start">‹</div>
-                                <div class="tl-handle end" data-drag="end">›</div>
+                            <div class="tl-ticks">
+                                <button type="button" class="mini-link" data-ui="shiftBack"></button>
+                                <span data-scale="0"></span><span data-scale="1"></span><span data-scale="2"></span><span data-scale="3"></span><span data-scale="4"></span>
+                                <button type="button" class="mini-link" data-ui="shiftForward"></button>
                             </div>
-                            <div class="tl-playhead" data-ui="playhead" hidden></div>
-                        </div>
-                        <div class="tl-scale num">
-                            <button type="button" class="mini-link" data-ui="shiftBack"></button>
-                            <span data-scale="0"></span><span data-scale="1"></span><span data-scale="2"></span><span data-scale="3"></span><span data-scale="4"></span>
-                            <button type="button" class="mini-link" data-ui="shiftForward"></button>
                         </div>
                     </div>
                     <div class="m-sec" data-m-tab="eksport">
@@ -3230,16 +3956,26 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
         refs = {
             backdrop,
             title: q('title'), subtitle: q('subtitle'), close: q('close'), notice: q('notice'),
-            aspectBar: q('aspectBar'), cropModeWrap: q('cropModeWrap'), cropModeBar: q('cropModeBar'),
-            sourceCard: q('sourceCard'), sourceHint: q('sourceHint'), resetLayout: q('resetLayout'),
+            aspectBar: q('aspectBar'), camCountWrap: q('camCountWrap'), camCountBar: q('camCountBar'),
+            sourceCard: q('sourceCard'), sourceHint: q('sourceHint'),
+            btnExpandFull: q('btnExpandFull'), btnSwap: q('btnSwap'), resetLayout: q('resetLayout'),
             sourceStage: q('sourceStage'), sourceCanvas: q('sourceCanvas'),
-            cropBox: q('cropBox'), gameBox: q('gameBox'), camBox: q('camBox'),
-            cropSliderRow: q('cropSliderRow'), cropPosSlider: q('cropPosSlider'), cropPosVal: q('cropPosVal'),
-            splitRatioRow: q('splitRatioRow'), splitRatioSlider: q('splitRatioSlider'), splitRatioVal: q('splitRatioVal'),
+            cropBox: q('cropBox'), gameBox: q('gameBox'),
+            camBoxes: [q('camBox'), q('camBox1'), q('camBox2'), q('camBox3')],
+            camLegend: q('camLegend'), controls916: q('controls916'),
+            zeroModeRow: q('zeroModeRow'), zeroModeBar: q('zeroModeBar'),
+            camLayoutRow: q('camLayoutRow'), camLayoutBar: q('camLayoutBar'),
+            contentFitRow: q('contentFitRow'), contentFitBar: q('contentFitBar'),
+            dockModeRow: q('dockModeRow'), dockModeBar: q('dockModeBar'),
+            bgFillRow: q('bgFillRow'), bgFillBar: q('bgFillBar'),
+            cropPosRow: q('cropPosRow'), cropPosSlider: q('cropPosSlider'), cropPosVal: q('cropPosVal'),
+            splitRatioRow: q('splitRatioRow'), splitRatioLabel: q('splitRatioLabel'), splitRatioSlider: q('splitRatioSlider'), splitRatioVal: q('splitRatioVal'),
+            splitLRRow: q('splitLRRow'), splitLRSlider: q('splitLRSlider'), splitLRVal: q('splitLRVal'),
             previewCard: q('previewCard'), resultDims: q('resultDims'), resultBox: q('resultBox'), resultCanvas: q('resultCanvas'),
-            safeOverlay: q('safeOverlay'), safeRow: q('safeRow'), safeToggle: q('safeToggle'),
-            safeTop: q('safeTop'), safeBottom: q('safeBottom'),
-            previewBtn: q('previewBtn'), muteBtn: q('muteBtn'), methodNote: q('methodNote'),
+            overlayIcon: q('overlayIcon'), safeOverlay: q('safeOverlay'), safeToggle: q('safeToggle'),
+            safeTop: q('safeTop'), safeBottom: q('safeBottom'), methodNote: q('methodNote'),
+            previewBtn: q('previewBtn'), playMainIcon: q('playMainIcon'), playMainLabel: q('playMainLabel'),
+            muteBtn: q('muteBtn'), playPosLabel: q('playPosLabel'), kbdHint: q('kbdHint'),
             fromLabel: q('fromLabel'), toLabel: q('toLabel'), startLabel: q('startLabel'), endLabel: q('endLabel'), durLabel: q('durLabel'),
             tlTrack: q('tlTrack'), tlSel: q('tlSel'), playhead: q('playhead'),
             shiftBack: q('shiftBack'), shiftForward: q('shiftForward'),
@@ -3253,12 +3989,25 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
             mSections: [...backdrop.querySelectorAll('.m-sec')]
         };
 
-        // Zatrzymaj klawisze (spacja, strzalki, M), aby Kick nie reagowal pod spodem.
+        // Zatrzymaj klawisze, aby Kick pod spodem nie reagowal (Space, strzalki, M).
         backdrop.addEventListener('keydown', e => {
             if (e.key === 'Escape') {
                 e.preventDefault();
                 e.stopPropagation();
                 close();
+                return;
+            }
+            const tag = e.target?.tagName;
+            if (e.code === 'Space' && tag !== 'INPUT' && tag !== 'BUTTON') {
+                e.preventDefault();
+                e.stopPropagation();
+                void togglePreview();
+                return;
+            }
+            if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && tag !== 'INPUT') {
+                e.preventDefault();
+                e.stopPropagation();
+                seekPlayPos(state.playPos + (e.key === 'ArrowLeft' ? -1 : 1));
                 return;
             }
             e.stopPropagation();
@@ -3271,8 +4020,40 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
             saveChannelLayout(currentSlug);
             updateBoxesAndSliders();
         });
-        initSegBar(refs.cropModeBar, () => state.cropMode, val => {
-            state.cropMode = val;
+        initSegBar(refs.camCountBar, () => state.camCount, val => {
+            state.camCount = clamp(Number(val), 0, 4);
+            saveChannelLayout(currentSlug);
+            updateBoxesAndSliders();
+        });
+        initSegBar(refs.zeroModeBar, () => state.zeroMode, val => {
+            state.zeroMode = val;
+            saveChannelLayout(currentSlug);
+            updateBoxesAndSliders();
+        });
+        initSegBar(refs.camLayoutBar, () => state.camLayout, val => {
+            state.camLayout = val;
+            saveChannelLayout(currentSlug);
+            updateBoxesAndSliders();
+        });
+        initSegBar(refs.contentFitBar, () => state.contentFit, val => {
+            if (val === 'contain') {
+                if (!isFullRect(state.gameRect)) state.savedCoverGameRect = { ...state.gameRect };
+                state.contentFit = 'contain';
+                state.gameRect = { x: 0, y: 0, w: 1, h: 1 };
+            } else {
+                state.contentFit = 'cover';
+                if (isFullRect(state.gameRect)) state.gameRect = { ...state.savedCoverGameRect };
+            }
+            saveChannelLayout(currentSlug);
+            updateBoxesAndSliders();
+        });
+        initSegBar(refs.dockModeBar, () => state.dockMode, val => {
+            state.dockMode = val;
+            saveChannelLayout(currentSlug);
+            updateBoxesAndSliders();
+        });
+        initSegBar(refs.bgFillBar, () => state.bgFill, val => {
+            state.bgFill = val;
             saveChannelLayout(currentSlug);
             updateBoxesAndSliders();
         });
@@ -3281,7 +4062,6 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
             updateBoxesAndSliders();
         });
 
-        // Przeciaganie ramki Crop
         refs.cropBox.addEventListener('pointerdown', e => {
             if (e.button !== 0) return;
             e.preventDefault();
@@ -3305,8 +4085,14 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
             refs.cropBox.addEventListener('pointercancel', onUp);
         });
 
-        bindDragBox(refs.camBox, 'cam');
-        bindDragBox(refs.gameBox, 'game');
+        bindDragBox(refs.gameBox, () => state.gameRect, r => { state.gameRect = r; });
+        for (let slot = 0; slot < 4; slot++) {
+            bindDragBox(
+                refs.camBoxes[slot],
+                () => state.camRects[state.camOrder[slot]],
+                r => { state.camRects[state.camOrder[slot]] = r; }
+            );
+        }
 
         refs.cropPosSlider.addEventListener('input', () => {
             state.cropPos = Number(refs.cropPosSlider.value);
@@ -3318,53 +4104,116 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
             updateBoxesAndSliders();
             saveChannelLayout(currentSlug);
         });
+        refs.splitLRSlider.addEventListener('input', () => {
+            state.splitLR = Number(refs.splitLRSlider.value);
+            updateBoxesAndSliders();
+            saveChannelLayout(currentSlug);
+        });
         refs.safeToggle.addEventListener('click', () => {
             state.safeZones = !state.safeZones;
+            saveChannelLayout(currentSlug);
+            updateBoxesAndSliders();
+        });
+        refs.btnExpandFull.addEventListener('click', () => {
+            state.gameRect = { x: 0, y: 0, w: 1, h: 1 };
+            saveChannelLayout(currentSlug);
+            updateBoxesAndSliders();
+        });
+        refs.btnSwap.addEventListener('click', () => {
+            const active = state.camOrder.slice(0, state.camCount);
+            const rest = state.camOrder.slice(state.camCount);
+            if (active.length === 2) active.reverse();
+            else if (active.length > 2) active.push(active.shift());
+            state.camOrder = [...active, ...rest];
             saveChannelLayout(currentSlug);
             updateBoxesAndSliders();
         });
         refs.resetLayout.addEventListener('click', () => {
             state.cropPos = 50;
             state.splitRatio = 38;
-            state.camRect = { ...KickClipEncoder.DEFAULT_CAM_RECT };
-            state.gameRect = { ...KickClipEncoder.DEFAULT_GAME_RECT };
+            state.splitLR = 50;
+            state.camOrder = [0, 1, 2, 3];
+            state.camRects = cloneRects(KickClipEncoder.DEFAULT_CAM_RECTS);
+            state.camRect = { ...state.camRects[0] };
+            state.savedCoverGameRect = { ...KickClipEncoder.DEFAULT_GAME_RECT };
+            state.gameRect = state.contentFit === 'contain'
+                ? { x: 0, y: 0, w: 1, h: 1 }
+                : { ...KickClipEncoder.DEFAULT_GAME_RECT };
             saveChannelLayout(currentSlug);
             updateBoxesAndSliders();
         });
-        refs.previewBtn.addEventListener('click', togglePreview);
+
+        refs.resultBox.addEventListener('click', () => { void togglePreview(); });
+        refs.previewBtn.addEventListener('click', () => { void togglePreview(); });
         refs.muteBtn.addEventListener('click', () => {
             previewMuted = !previewMuted;
             if (previewVideo) previewVideo.muted = previewMuted;
-            refs.muteBtn.textContent = previewMuted ? t().previewUnmute : t().previewMute;
-            refs.muteBtn.setAttribute('aria-pressed', String(previewMuted));
+            syncPlayControls();
         });
 
-        // Uchwyty osi czasu
+        // Uchwyty osi czasu, przesuwanie calego zakresu i klikniecie = przewijanie (seek)
         refs.tlTrack.addEventListener('pointerdown', e => {
-            const handle = e.target.closest('[data-drag]');
-            if (!handle || e.button !== 0) return;
-            e.preventDefault();
-            const which = handle.dataset.drag;
+            if (e.button !== 0) return;
             const rect = refs.tlTrack.getBoundingClientRect();
-            try { handle.setPointerCapture(e.pointerId); } catch { /* ok */ }
-            const onMove = ev => {
-                const frac = clamp((ev.clientX - rect.left) / Math.max(1, rect.width), 0, 1);
-                const sec = state.windowStart + frac * WINDOW_SPAN_SEC;
-                if (which === 'start') {
-                    state.selStart = clamp(sec, state.windowStart, state.selEnd - MIN_CLIP_SEC);
-                } else {
-                    state.selEnd = clamp(sec, state.selStart + MIN_CLIP_SEC, Math.min(state.totalDuration, state.windowStart + WINDOW_SPAN_SEC));
-                }
-                updateBoxesAndSliders();
-            };
-            const onUp = () => {
-                handle.removeEventListener('pointermove', onMove);
-                handle.removeEventListener('pointerup', onUp);
-                handle.removeEventListener('pointercancel', onUp);
-            };
-            handle.addEventListener('pointermove', onMove);
-            handle.addEventListener('pointerup', onUp);
-            handle.addEventListener('pointercancel', onUp);
+            const secAt = clientX => state.windowStart + clamp((clientX - rect.left) / Math.max(1, rect.width), 0, 1) * WINDOW_SPAN_SEC;
+            const handle = e.target.closest('[data-drag]');
+            if (handle) {
+                e.preventDefault();
+                const which = handle.dataset.drag;
+                try { handle.setPointerCapture(e.pointerId); } catch { /* ok */ }
+                const onMove = ev => {
+                    const sec = secAt(ev.clientX);
+                    if (which === 'start') {
+                        state.selStart = clamp(sec, state.windowStart, state.selEnd - MIN_CLIP_SEC);
+                    } else {
+                        state.selEnd = clamp(sec, state.selStart + MIN_CLIP_SEC, Math.min(state.totalDuration, state.windowStart + WINDOW_SPAN_SEC));
+                    }
+                    invalidatePreviewIfRangeChanged();
+                    updateBoxesAndSliders();
+                };
+                const onUp = () => {
+                    handle.removeEventListener('pointermove', onMove);
+                    handle.removeEventListener('pointerup', onUp);
+                    handle.removeEventListener('pointercancel', onUp);
+                };
+                handle.addEventListener('pointermove', onMove);
+                handle.addEventListener('pointerup', onUp);
+                handle.addEventListener('pointercancel', onUp);
+                return;
+            }
+
+            if (e.target === refs.tlSel) {
+                const startX = e.clientX;
+                const origStart = state.selStart;
+                const origEnd = state.selEnd;
+                const dur = origEnd - origStart;
+                let moved = false;
+                try { refs.tlSel.setPointerCapture(e.pointerId); } catch { /* ok */ }
+                const onMove = ev => {
+                    const dxPx = ev.clientX - startX;
+                    if (Math.abs(dxPx) > 4) moved = true;
+                    if (!moved) return;
+                    const deltaSec = (dxPx / Math.max(1, rect.width)) * WINDOW_SPAN_SEC;
+                    const maxEnd = Math.min(state.totalDuration, state.windowStart + WINDOW_SPAN_SEC);
+                    const ns = clamp(origStart + deltaSec, state.windowStart, Math.max(state.windowStart, maxEnd - dur));
+                    state.selStart = ns;
+                    state.selEnd = Math.min(maxEnd, ns + dur);
+                    invalidatePreviewIfRangeChanged();
+                    updateBoxesAndSliders();
+                };
+                const onUp = ev => {
+                    refs.tlSel.removeEventListener('pointermove', onMove);
+                    refs.tlSel.removeEventListener('pointerup', onUp);
+                    refs.tlSel.removeEventListener('pointercancel', onUp);
+                    if (!moved) seekPlayPos(secAt(ev.clientX));
+                };
+                refs.tlSel.addEventListener('pointermove', onMove);
+                refs.tlSel.addEventListener('pointerup', onUp);
+                refs.tlSel.addEventListener('pointercancel', onUp);
+                return;
+            }
+
+            seekPlayPos(secAt(e.clientX));
         });
 
         backdrop.querySelectorAll('[data-nudge]').forEach(btn => {
@@ -3376,6 +4225,7 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
                 } else {
                     state.selEnd = clamp(state.selEnd + delta, state.selStart + MIN_CLIP_SEC, Math.min(state.totalDuration, state.windowStart + WINDOW_SPAN_SEC));
                 }
+                invalidatePreviewIfRangeChanged();
                 updateBoxesAndSliders();
             });
         });
@@ -3388,6 +4238,7 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
                 state.selEnd = Math.min(state.totalDuration, nextStart + dur);
                 if (state.selStart < state.windowStart) state.windowStart = Math.max(0, state.selStart);
                 if (state.selEnd > state.windowStart + WINDOW_SPAN_SEC) state.windowStart = Math.max(0, state.selEnd - WINDOW_SPAN_SEC);
+                invalidatePreviewIfRangeChanged();
                 updateBoxesAndSliders();
             });
         });
@@ -3396,6 +4247,7 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
             state.windowStart = Math.max(0, state.windowStart - WINDOW_SPAN_SEC);
             state.selStart = clamp(state.selStart - WINDOW_SPAN_SEC, 0, Math.max(0, state.totalDuration - MIN_CLIP_SEC));
             state.selEnd = clamp(state.selEnd - WINDOW_SPAN_SEC, state.selStart + MIN_CLIP_SEC, state.totalDuration);
+            invalidatePreviewIfRangeChanged();
             updateBoxesAndSliders();
         });
         refs.shiftForward.addEventListener('click', () => {
@@ -3403,6 +4255,7 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
             state.windowStart = Math.min(maxWin, state.windowStart + WINDOW_SPAN_SEC);
             state.selStart = clamp(state.selStart + WINDOW_SPAN_SEC, 0, Math.max(0, state.totalDuration - MIN_CLIP_SEC));
             state.selEnd = clamp(state.selEnd + WINDOW_SPAN_SEC, state.selStart + MIN_CLIP_SEC, state.totalDuration);
+            invalidatePreviewIfRangeChanged();
             updateBoxesAndSliders();
         });
 
@@ -3431,25 +4284,45 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
         set('[data-ui="f169h"]', txt.format169Hint);
         set('[data-ui="f916"]', txt.format916);
         set('[data-ui="f916h"]', txt.format916Hint);
-        set('[data-ui="mCrop"]', txt.modeCrop);
-        set('[data-ui="mCroph"]', txt.modeCropHint);
-        set('[data-ui="mBlur"]', txt.modeBlur);
-        set('[data-ui="mBlurh"]', txt.modeBlurHint);
-        set('[data-ui="mSplit"]', txt.modeSplit);
-        set('[data-ui="mSplith"]', txt.modeSplitHint);
+        for (let i = 0; i <= 4; i++) {
+            set(`[data-ui="cam${i}"]`, txt[`cam${i}`]);
+            set(`[data-ui="cam${i}h"]`, txt[`cam${i}h`]);
+        }
         set('[data-ui="sourceCard"]', txt.sourceCard);
         set('[data-ui="previewCard"]', txt.previewCard);
         set('[data-ui="tagCrop"]', txt.tagCrop);
         set('[data-ui="tagGame"]', txt.tagGame);
-        set('[data-ui="tagCam"]', txt.tagCam);
-        set('[data-ui="cropPosLabel"]', txt.cropPosLabel);
-        set('[data-ui="splitRatioLabel"]', txt.splitRatioLabel);
-        refs.safeToggle.textContent = txt.safeZones;
+        refs.btnExpandFull.textContent = txt.expandFullBtn;
+        refs.btnSwap.textContent = `\u21C4 ${txt.swapBtn}`;
         refs.resetLayout.textContent = txt.resetLayout;
+        set('[data-ui="zeroModeLabel"]', txt.zeroModeLabel);
+        set('[data-ui="zeroContain"]', txt.zeroContain);
+        set('[data-ui="zeroContainH"]', txt.zeroContainH);
+        set('[data-ui="zeroCrop"]', txt.zeroCrop);
+        set('[data-ui="zeroCropH"]', txt.zeroCropH);
+        set('[data-ui="camLayoutLabel"]', txt.camLayoutLabel);
+        set('[data-ui="layoutTop"]', txt.layoutTop);
+        set('[data-ui="layoutTopBottom"]', txt.layoutTopBottom);
+        set('[data-ui="contentFitLabel"]', txt.contentFitLabel);
+        set('[data-ui="fitCover"]', txt.fitCover);
+        set('[data-ui="fitCoverH"]', txt.fitCoverH);
+        set('[data-ui="fitContain"]', txt.fitContain);
+        set('[data-ui="fitContainH"]', txt.fitContainH);
+        set('[data-ui="dockModeLabel"]', txt.dockModeLabel);
+        set('[data-ui="dockUnder"]', txt.dockUnder);
+        set('[data-ui="dockCenter"]', txt.dockCenter);
+        set('[data-ui="bgFillLabel"]', txt.bgFillLabel);
+        set('[data-ui="bgBlur"]', txt.bgBlur);
+        set('[data-ui="bgBlurH"]', txt.bgBlurH);
+        set('[data-ui="bgBlack"]', txt.bgBlack);
+        set('[data-ui="bgBlackH"]', txt.bgBlackH);
+        set('[data-ui="cropPosLabel"]', txt.cropPosLabel);
+        set('[data-ui="splitLRLabel"]', txt.splitLRLabel);
+        refs.safeToggle.textContent = txt.safeZones;
         refs.safeTop.textContent = txt.safeTop;
         refs.safeBottom.textContent = txt.safeBottom;
-        refs.previewBtn.textContent = previewActive ? txt.previewPause : txt.previewPlay;
-        refs.muteBtn.textContent = previewMuted ? txt.previewUnmute : txt.previewMute;
+        refs.kbdHint.textContent = txt.kbdHint;
+        refs.tlTrack.title = txt.tlTitle;
         set('[data-ui="fromLabel"]', txt.fromLabel);
         set('[data-ui="toLabel"]', txt.toLabel);
         refs.shiftBack.textContent = txt.shiftBack;
@@ -3460,6 +4333,7 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
         set('[data-ui="tabFrame"]', txt.tabFrame);
         set('[data-ui="tabRange"]', txt.tabRange);
         set('[data-ui="tabExport"]', txt.tabExport);
+        syncPlayControls();
     }
 
     function mountHost() {
@@ -3483,9 +4357,13 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
 
         const saved = loadChannelLayout(slug);
         Object.assign(state, saved);
+        state.savedCoverGameRect = (saved.contentFit === 'cover' && !isFullRect(saved.gameRect))
+            ? { ...saved.gameRect }
+            : { ...KickClipEncoder.DEFAULT_GAME_RECT };
         state.exporting = false;
         sourceInfo = null;
         segmentCache.clear();
+        clearPreviewMedia();
         showNotice('');
         refs.subtitle.textContent = t().sourceLoading;
         captureCurrentFrame(mainVideo);
@@ -3513,6 +4391,7 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
                 state.selEnd = Math.max(MIN_CLIP_SEC, state.totalDuration - 12);
                 state.selStart = Math.max(0, state.selEnd - 30);
             }
+            state.playPos = state.selStart;
             state.windowStart = clamp(state.selEnd - WINDOW_SPAN_SEC + 12, 0, Math.max(0, state.totalDuration - WINDOW_SPAN_SEC));
             refs.subtitle.textContent = (src.type === 'vod' ? t().sourceVod : t().sourceReady)(slug, src.selectedRendition.label);
         } catch (error) {
@@ -3528,7 +4407,7 @@ function createKickClipper({ fetchImpl = window.fetch.bind(window), onToast = ()
     function close() {
         if (!isOpen) return;
         exportAbort?.abort();
-        stopPreview();
+        clearPreviewMedia();
         isOpen = false;
         segmentCache.clear();
         host?.remove();
